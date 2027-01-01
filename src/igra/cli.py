@@ -37,6 +37,7 @@ from igra.diff import (
     get_toc_entries,
 )
 from igra.files import UnsafePathError
+from igra.locks import LockError, project_lock
 from igra.metadata import SnapshotMetadata, load_metadata
 from igra.restore import restore_snapshot
 from igra.storage import (
@@ -67,8 +68,8 @@ snapshot_app = typer.Typer(
 app.add_typer(snapshot_app, name="snapshot")
 
 
-def _refuse_unsafe_paths(command: Callable[..., None]) -> Callable[..., None]:
-    """Report an unsafe snapshot name or path as invalid usage (exit code 2)."""
+def _report_refusals(command: Callable[..., None]) -> Callable[..., None]:
+    """Report an unsafe path (exit code 2) or a conflicting operation (1)."""
 
     @wraps(command)
     def wrapper(*args: object, **kwargs: object) -> None:
@@ -77,6 +78,9 @@ def _refuse_unsafe_paths(command: Callable[..., None]) -> Callable[..., None]:
         except UnsafePathError as exc:
             typer.secho(str(exc), fg=typer.colors.RED)
             raise typer.Exit(code=2) from exc
+        except LockError as exc:
+            typer.secho(str(exc), fg=typer.colors.RED)
+            raise typer.Exit(code=1) from exc
 
     return wrapper
 
@@ -106,7 +110,7 @@ def main(
 
 
 @app.command()
-@_refuse_unsafe_paths
+@_report_refusals
 def init(
     host: str = typer.Option(None, "--host", help="PostgreSQL host."),
     port: int = typer.Option(None, "--port", help="PostgreSQL port."),
@@ -145,7 +149,7 @@ def init(
                "or you will be prompted when needed.")
 
 @app.command()
-@_refuse_unsafe_paths
+@_report_refusals
 def status() -> None:
     """Show IGRA connectivity and basic database info."""
     try:
@@ -179,7 +183,7 @@ def status() -> None:
     console.print(table)
 
 @snapshot_app.command("create")
-@_refuse_unsafe_paths
+@_report_refusals
 def snapshot_create(
     name: str = typer.Argument(..., help="Name for the new snapshot."),
 ) -> None:
@@ -218,7 +222,7 @@ def snapshot_create(
     console.print(table)
     
 @snapshot_app.command("restore")
-@_refuse_unsafe_paths
+@_report_refusals
 def snapshot_restore(
     name: str = typer.Argument(..., help="Name of the snapshot to restore."),
     yes: bool = typer.Option(
@@ -255,7 +259,7 @@ def snapshot_restore(
 
     try:
         result = restore_snapshot(name, config.database, password)
-    except SnapshotNotFoundError as exc:
+    except (SnapshotNotFoundError, ConnectionError_) as exc:
         typer.secho(str(exc), fg=typer.colors.RED)
         raise typer.Exit(code=3) from exc
 
@@ -282,7 +286,7 @@ def snapshot_restore(
     raise typer.Exit(code=1)
     
 @snapshot_app.command("list")
-@_refuse_unsafe_paths
+@_report_refusals
 def snapshot_list() -> None:
     """List all stored snapshots."""
     try:
@@ -317,7 +321,7 @@ def snapshot_list() -> None:
     console.print(table)
 
 @snapshot_app.command("show")
-@_refuse_unsafe_paths
+@_report_refusals
 def snapshot_show(
     name: str = typer.Argument(..., help="Name of the snapshot to inspect."),
 ) -> None:
@@ -359,7 +363,7 @@ def snapshot_show(
     console.print(tables_table)
 
 @snapshot_app.command("diff")
-@_refuse_unsafe_paths
+@_report_refusals
 def snapshot_diff(
     snapshot_a: str = typer.Argument(..., help="First snapshot name."),
     snapshot_b: str = typer.Argument(..., help="Second snapshot name."),
@@ -373,24 +377,25 @@ def snapshot_diff(
         typer.secho(str(exc), fg=typer.colors.RED)
         raise typer.Exit(code=3) from exc
 
-    for name in (snapshot_a, snapshot_b):
-        if not snapshot_exists(name):
-            typer.secho(f"No snapshot named '{name}' exists.", fg=typer.colors.RED)
-            raise typer.Exit(code=3)
+    with project_lock(exclusive=False):
+        for name in (snapshot_a, snapshot_b):
+            if not snapshot_exists(name):
+                typer.secho(f"No snapshot named '{name}' exists.", fg=typer.colors.RED)
+                raise typer.Exit(code=3)
 
-    try:
-        with open_snapshot(snapshot_a) as files_a, open_snapshot(snapshot_b) as files_b:
-            entries_a = get_toc_entries(files_a.open(DUMP_FILE_NAME))
-            entries_b = get_toc_entries(files_b.open(DUMP_FILE_NAME))
-    except DiffError as exc:
-        typer.secho(str(exc), fg=typer.colors.RED)
-        raise typer.Exit(code=3) from exc
+        try:
+            with open_snapshot(snapshot_a) as files_a, open_snapshot(snapshot_b) as files_b:
+                entries_a = get_toc_entries(files_a.open(DUMP_FILE_NAME))
+                entries_b = get_toc_entries(files_b.open(DUMP_FILE_NAME))
+        except DiffError as exc:
+            typer.secho(str(exc), fg=typer.colors.RED)
+            raise typer.Exit(code=3) from exc
 
-    schema_result = compute_schema_diff(entries_a, entries_b)
+        schema_result = compute_schema_diff(entries_a, entries_b)
 
-    meta_a = _read_metadata(snapshot_a)
-    meta_b = _read_metadata(snapshot_b)
-    row_diffs = compute_row_count_diff(meta_a, meta_b)
+        meta_a = _read_metadata(snapshot_a)
+        meta_b = _read_metadata(snapshot_b)
+        row_diffs = compute_row_count_diff(meta_a, meta_b)
 
     console.print(
         f"Comparing [bold]'{escape(snapshot_a)}'[/bold] -> [bold]'{escape(snapshot_b)}'[/bold]\n"
@@ -431,7 +436,7 @@ def snapshot_diff(
         console.print("No differences found.")
 
 @snapshot_app.command("delete")
-@_refuse_unsafe_paths
+@_report_refusals
 def snapshot_delete(
     name: str = typer.Argument(..., help="Name of the snapshot to delete."),
     yes: bool = typer.Option(
@@ -457,7 +462,8 @@ def snapshot_delete(
             raise typer.Exit(code=0)
 
     try:
-        delete_snapshot_directory(name)
+        with project_lock(exclusive=True):
+            delete_snapshot_directory(name)
     except SnapshotNotFoundError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=3) from exc

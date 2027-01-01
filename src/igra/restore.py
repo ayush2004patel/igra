@@ -22,9 +22,11 @@ from datetime import UTC, datetime
 
 from igra.adapter.postgres import (
     ConnectionError_,
+    DatabaseLock,
     RestoreError,
     connect,
     create_database,
+    database_lock,
     drop_database,
     rename_database,
     restore_database,
@@ -32,6 +34,7 @@ from igra.adapter.postgres import (
 )
 from igra.config import DatabaseConfig
 from igra.integrity import IntegrityError, load_integrity_record, verify_checksum
+from igra.locks import LockError, project_lock
 from igra.metadata import SnapshotMetadata, load_metadata
 from igra.storage import (
     CHECKSUM_FILE_NAME,
@@ -81,15 +84,27 @@ def restore_snapshot(
     Never described or implemented as atomic (ARCHITECTURE.md section 11).
     Returns a RestoreResult reflecting exactly which stage was reached,
     regardless of success or failure.
+
+    Raises ConnectionError_ if the target cannot be reached, and LockError
+    if a conflicting operation is running. Nothing has changed then.
     """
     # Each file is opened once and used through the whole restore, so the
     # bytes given to pg_restore are the bytes whose checksum was verified.
-    with open_snapshot(name) as snapshot:
-        return _restore_opened_snapshot(name, snapshot, config, password)
+    with (
+        project_lock(exclusive=False),
+        open_snapshot(name) as snapshot,
+        connect(config, password) as conn,
+        database_lock(conn, exclusive=True) as lock,
+    ):
+        return _restore_opened_snapshot(name, snapshot, config, password, lock)
 
 
 def _restore_opened_snapshot(
-    name: str, snapshot: SnapshotFiles, config: DatabaseConfig, password: str
+    name: str,
+    snapshot: SnapshotFiles,
+    config: DatabaseConfig,
+    password: str,
+    lock: DatabaseLock,
 ) -> RestoreResult:
     # --- Stage 1: checksum verification ---
     try:
@@ -168,7 +183,27 @@ def _restore_opened_snapshot(
             target_database_state=TARGET_STATE_UNTOUCHED,
         )
 
+    # The scratch restore can take long enough for the lock to be lost, and
+    # another operation to start, without this process noticing.
+    try:
+        lock.require_held()
+    except LockError:
+        _safe_drop(config, password, scratch_name)
+        return RestoreResult(
+            snapshot_name=name,
+            checksum_verified=True,
+            scratch_restore_succeeded=True,
+            validation_passed=True,
+            replacement_completed=False,
+            failure_stage=FAILURE_STAGE_REPLACEMENT,
+            target_database_state=TARGET_STATE_UNTOUCHED,
+        )
+
     # --- Stage 5: protected replacement ---
+    # Terminating the target's sessions also ends the session holding the
+    # database lock. Until ticket 1.2 hands protection over to PostgreSQL's
+    # own lock, the two renames below are not protected by it. The two
+    # tickets must be released together.
     prev_name = _prev_db_name(config.dbname)
     try:
         terminate_connections(config, password, config.dbname)

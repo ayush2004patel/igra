@@ -24,17 +24,6 @@ from tests.pg_server import (
 TOKEN = "0123456789abcdef"
 
 
-@pytest.fixture(scope="module")
-def private_server():
-    """A separate private cluster, so these tests never alter the suite's server."""
-    try:
-        harness.find_server_bindir()
-    except UnsafeServerError as exc:
-        pytest.skip(str(exc))
-    with disposable_server({}) as server:
-        yield server
-
-
 @pytest.fixture
 def unmarked(private_server):
     """The private server, seen as if it were somebody's existing server."""

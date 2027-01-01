@@ -118,8 +118,9 @@ The validation row must be tested through the `restore` command path, not only b
 | Filesystem races | A directory or file replaced by a link, moved away, or replaced by another one, after it was checked | The replacement is never read, written or deleted; a moved capture is not reported as successful | 1.1 |
 | Hard links | A snapshot file or `config.toml` linked to a file elsewhere | The other file keeps its content | 1.1 |
 | Dump edited in place | The open dump file is overwritten between the checksum and the swap | `untouched`, exit `4` | 1.3 |
-| Concurrent operations | Every conflicting pair in ARCHITECTURE §5.3, within one project and across two projects using the same database; a holder killed mid-operation; a role with no access beyond what `create` needs today | Immediate failure, nothing changed, locks released | 1.4 |
+| Concurrent operations | Every conflicting pair in ARCHITECTURE §5.3, within one project and across two projects using the same database; a holder killed mid-operation; a role with no access beyond what `create` needs today; the lock lost during a capture or restore; a linked, hard-linked or replaced lock file | Immediate failure, nothing changed, locks released | 1.4 |
 | Swap, before commit | Failure before, between and after the renames; process killed; a session that cannot be terminated | `untouched`, original OID still under the target name | 1.2 |
+| Lock handoff | Captures and restores competing during the swap; IGRA's lock session killed before, between and after the two confirmations; a rename that completes before anything was confirmed | No capture or second restore ever overlaps the swap; no commit without both confirmations | 1.2 |
 | Swap, reconnecting clients | 8 clients reconnecting continuously, repeated | `replaced` every time | 1.2 |
 | Swap, after commit | Error during a later step | `replaced`, exit `0`, warning shown | 1.3 |
 | Swap, ambiguous commit | Connection lost during commit, where the transaction committed, aborted, was still in progress, or could not be checked | Verified state, or `unknown` with exit `5` and nothing deleted | 1.3 |

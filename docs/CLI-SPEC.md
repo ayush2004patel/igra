@@ -209,7 +209,7 @@ igra snapshot restore <name> [--yes]
 | Snapshot not found | `untouched` | `1` |
 | Invalid or unsafe snapshot name or path | `untouched` | `2` |
 | Server unreachable or target database missing before the restore starts | `untouched` | `3` |
-| Another IGRA operation conflicts | `untouched` | `1` |
+| Another IGRA operation conflicts, or the database lock was lost before the swap | `untouched` | `1` |
 | Checksum failed, or snapshot files missing or corrupted, including a dump that changed during the restore | `untouched` | `4` |
 | Scratch restore failed | `untouched` | `1` |
 | Validation failed | `untouched` | `1` |
@@ -219,6 +219,8 @@ igra snapshot restore <name> [--yes]
 | Connection lost during commit, state then verified | `untouched` or `replaced` | `1` or `0` |
 | Connection lost during commit, state could not be verified | `unknown` | `5` |
 | Interrupted before commit | `untouched` | `130` |
+
+**Requirements:** the role must be allowed to connect to the target database, and the database must have a free connection slot (ARCHITECTURE §5.3). Otherwise the command exits `3` and nothing has changed.
 
 **Confirmation requirement:** must prompt for explicit confirmation before proceeding, per PRD §9. The prompt names the target database and the snapshot. `--yes` skips it. The snapshot's existence and the version check come first, so the user is never asked to confirm a restore that cannot start.
 

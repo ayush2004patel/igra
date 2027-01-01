@@ -13,8 +13,8 @@
 | 0.1 | Isolate the integration tests | M | — | **Done**, approved |
 | 0.2 | Settle the specifications | S | — | **Done**, approved |
 | 1.1 | Contain snapshot paths | S | 0.1, 0.2 | **Done**, approved |
-| 1.4 | Prevent conflicting operations | M | 1.1 | Not started; starts with a prototype |
-| 1.2 | Transactional swap | M | 1.4 | Not started |
+| 1.4 | Prevent conflicting operations | M | 1.1 | **Done**, approved. Not releasable without 1.2 |
+| 1.2 | Transactional swap and lock handoff | M | 1.4 | Not started. Must follow 1.4 directly |
 | 1.3 | Accurate outcomes and cleanup | M | 1.2 | Not started |
 | 2.1 | Consistent capture | M | 1.4 | Not started; starts with a prototype |
 | 2.2 | Preserve database settings | L | 1.3 | Not started |
@@ -71,6 +71,11 @@ Work order follows the table. Update this table when a ticket changes state.
 | D17 | Linux and macOS are supported, with WSL or Docker on Windows. Native Windows support is deferred | ARCHITECTURE §15.1 |
 | D18 | Officially maintained PostgreSQL versions are targeted, subject to compatibility testing | ARCHITECTURE §15 |
 | D19 | Docker is optional packaging, not a runtime dependency | ARCHITECTURE §15.1, PRD §10 |
+| D20 | The database lock is an advisory lock inside the target database, and the project lock is an operating-system lock on `.igra/lock` | ARCHITECTURE §5.3 |
+| D21 | `restore` may require `CONNECT` on the target and one free connection slot. `create` gets no new requirement | ARCHITECTURE §5.3 |
+| D22 | A lock is released about 60 seconds after the network is lost, where the server supports it | ARCHITECTURE §5.3 |
+| D23 | The handoff leaves no unprotected interval and never relies on a single confirmation | ARCHITECTURE §10.1 |
+| D24 | Tickets 1.4 and 1.2 are one safety change. 1.4 is not merged or released without 1.2 | §6 |
 
 ---
 
@@ -122,15 +127,16 @@ Work order follows the table. Update this table when a ticket changes state.
 - **Left to later tickets:** a snapshot that does not exist still exits `3` (3.3); two restores in the same second collide on the previous-database name (2.6).
 
 **1.4 Prevent conflicting operations**
-- **Scope:** ARCHITECTURE §5.3. Prototype database-level coordination first and present the design for approval, then implement it with the project lock.
-- **Prototype answers:** does the protection survive session termination and the rename? Does it work across projects? Which permissions does it need, for `create` in particular?
+- **Scope:** both locks in ARCHITECTURE §5.3, and the ownership checks in `create` and `restore`. The handoff during the swap belongs to 1.2.
+- **Implementation:** `locks.py` holds the project lock, and `database_lock` in the adapter the database lock.
 - **Done when:** every conflicting pair, including capture and restore from different projects, fails immediately with a clear message, and a killed process leaves no lock behind.
 - **Tests:** TESTING §7, concurrent operations.
 
-**1.2 Transactional swap**
-- **Scope:** ARCHITECTURE §10.1. The previous database is still kept.
-- **Done when:** any failure before commit leaves the original database under its own name, and restore succeeds with 8 reconnecting clients.
-- **Tests:** TESTING §7, swap before commit and reconnecting clients.
+**1.2 Transactional swap and lock handoff**
+- **Scope:** ARCHITECTURE §10.1, including the lock handoff. The previous database is still kept.
+- **Why it cannot wait:** until it is done, the restore's own lock ends when the target's sessions are terminated, so the two renames are not protected by it.
+- **Done when:** any failure before commit leaves the original database under its own name, restore succeeds with 8 reconnecting clients, and no other IGRA operation ever overlaps the swap.
+- **Tests:** TESTING §7, lock handoff, swap before commit and reconnecting clients.
 
 **1.3 Accurate outcomes and cleanup**
 - **Scope:** ARCHITECTURE §11.1, and scratch cleanup after failures and Ctrl-C. Also verify the checksum again after `pg_restore` and before the swap (ARCHITECTURE §8.1).
@@ -204,7 +210,7 @@ Work order follows the table. Update this table when a ticket changes state.
 - **Tests:** the full suite and an import check.
 
 **4.2 CI coverage and lock file**
-- **Scope:** regenerate `uv.lock`, add type-checking, and test Python 3.12 and 3.13 on the oldest and newest supported PostgreSQL versions.
+- **Scope:** regenerate `uv.lock`, add type-checking, and test Python 3.12 and 3.13 on the oldest and newest supported PostgreSQL versions. Add a macOS job that runs the full suite, in particular the project lock, path containment and lock-session settings.
 - **Done when:** every job passes from a clean checkout.
 - **Tests:** the CI run.
 
@@ -223,6 +229,7 @@ Work order follows the table. Update this table when a ticket changes state.
 ## 6. Release Gates for v0.1.1
 
 - No critical, high or medium finding in §4 is open.
+- Tickets 1.4 and 1.2 are both done. They are merged together, never 1.4 alone.
 - Every test required by TESTING §7 exists and passes.
 - CI passes on every supported version.
 - A clean install has been tested.
@@ -234,6 +241,5 @@ Work order follows the table. Update this table when a ticket changes state.
 
 | # | Question | Needed by |
 |---|---|---|
-| Q4 | Which database-level coordination mechanism protects capture and restore across projects without new permissions? Answered by the 1.4 prototype | 1.4 |
 | Q5 | Do the table locks and schema comparison work as designed for capture? Answered by the 2.1 prototype | 2.1 |
 | Q6 | Is definition comparison reliable enough to ship? Answered by 3.2a | 3.2 |

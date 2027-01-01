@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import subprocess
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -18,6 +18,25 @@ import psycopg
 
 from igra.config import DatabaseConfig
 from igra.files import open_binary
+from igra.locks import LockError
+
+# Advisory locks are local to one database, so this constant is enough: the
+# lock is taken inside the target database and identifies it by itself,
+# however the connection was made. The value is "IGRA" in ASCII.
+_LOCK_KEY = 0x49475241
+
+# A lock must outlive idle periods, and be released about 60 seconds after
+# the network is lost: keepalives cover an idle connection (30 + 3 x 10 s),
+# tcp_user_timeout one with unacknowledged data. Settings that the server
+# does not have or cannot apply are skipped.
+_LOCK_SESSION_SETTINGS = {
+    "idle_session_timeout": "0",
+    "idle_in_transaction_session_timeout": "0",
+    "tcp_keepalives_idle": "30",
+    "tcp_keepalives_interval": "10",
+    "tcp_keepalives_count": "3",
+    "tcp_user_timeout": "60000",
+}
 
 
 class ConnectionError_(Exception):
@@ -61,6 +80,73 @@ def connect(config: DatabaseConfig, password: str) -> Iterator[psycopg.Connectio
         yield conn
     finally:
         conn.close()
+
+
+class DatabaseLock:
+    """A held database lock. It lasts exactly as long as its session."""
+
+    def __init__(self, conn: psycopg.Connection, mode: str) -> None:
+        self._conn = conn
+        self._mode = mode
+
+    def require_held(self) -> None:
+        """Raise LockError unless this session still holds the lock.
+
+        A session cannot lose the lock and get it back unnoticed, so success
+        means that it was held without interruption since it was taken.
+        """
+        try:
+            with self._conn.transaction():
+                row = self._conn.execute(
+                    "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' "
+                    "AND pid = pg_backend_pid() AND classid = 0 AND objid = %s "
+                    "AND objsubid = 1 AND mode = %s AND granted",
+                    (_LOCK_KEY, self._mode),
+                ).fetchone()
+        except psycopg.Error as exc:
+            raise LockError(f"The lock on the database was lost: {exc}") from exc
+        if row is None or row[0] == 0:
+            raise LockError("The lock on the database was lost.")
+
+
+@contextmanager
+def database_lock(conn: psycopg.Connection, *, exclusive: bool) -> Iterator[DatabaseLock]:
+    """Hold IGRA's lock on the database conn is connected to, or raise LockError.
+
+    Captures share it; a restore needs it exclusively. Needs no privilege
+    beyond being connected. conn must be a direct connection, not one
+    multiplexed by a transaction-pooling proxy.
+    """
+    suffix = "" if exclusive else "_shared"
+    try:
+        _prepare_lock_session(conn)
+        with conn.transaction():
+            row = conn.execute(f"SELECT pg_try_advisory_lock{suffix}(%s)", (_LOCK_KEY,)).fetchone()
+    except psycopg.Error as exc:
+        raise LockError(f"Could not lock the database: {exc}") from exc
+    if row is None or not row[0]:
+        raise LockError(
+            f"Another IGRA operation is using database '{conn.info.dbname}'. "
+            "Try again when it finishes."
+        )
+    try:
+        yield DatabaseLock(conn, "ExclusiveLock" if exclusive else "ShareLock")
+    finally:
+        # If this fails the session is gone, and the lock with it.
+        with suppress(psycopg.Error):
+            if conn.info.transaction_status == psycopg.pq.TransactionStatus.INERROR:
+                conn.rollback()
+            with conn.transaction():
+                conn.execute(f"SELECT pg_advisory_unlock{suffix}(%s)", (_LOCK_KEY,))
+
+
+def _prepare_lock_session(conn: psycopg.Connection) -> None:
+    for name, value in _LOCK_SESSION_SETTINGS.items():
+        with suppress(psycopg.Error), conn.transaction():
+            conn.execute(
+                "SELECT set_config(name, %s, false) FROM pg_settings WHERE name = %s",
+                (value, name),
+            )
 
 
 def get_server_version(conn: psycopg.Connection) -> str:

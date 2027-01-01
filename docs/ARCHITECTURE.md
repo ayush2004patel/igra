@@ -90,7 +90,7 @@ The snapshot engine has three operations, all built on the same underlying primi
 ```
 .igra/
 ├── config.toml                # connection settings, never a password
-├── lock                       # project lock file (§5.3)
+├── lock                       # project lock file, always empty (§5.3)
 └── snapshots/
     └── <snapshot-name>/
         ├── dump.pgcustom      # pg_dump custom-format archive (schema + data)
@@ -115,7 +115,7 @@ Snapshot names come from the user and become directory names, so they are never 
 | New names | 1–100 characters: ASCII letters, digits, `.`, `_`, `-`, starting with a letter or digit |
 | Existing names | A snapshot made by an earlier version may have another name, but only if it is a single path component. Empty names, `.`, `..`, absolute paths and names containing a path separator are always rejected |
 | Location | The snapshot directory must be a direct child of `.igra/snapshots` |
-| Symbolic links | Refused for `.igra`, `config.toml`, `snapshots`, the snapshot directory and the files inside it, for reading and writing |
+| Symbolic links | Refused for `.igra`, `config.toml`, `lock`, `snapshots`, the snapshot directory and the files inside it, for reading and writing |
 | Hard links | Cannot be told apart from ordinary files, so they are made harmless instead: IGRA only writes to files it has just created, and deleting a snapshot removes names, never the content of a file linked elsewhere |
 | Moved directories | An operation keeps using the directory it opened. A capture whose directory was moved or replaced fails, and a deletion refuses a directory other than the one it checked |
 | Deletion | The location and link checks are repeated immediately before anything is removed |
@@ -130,25 +130,57 @@ A rejected name changes nothing on disk or in any database.
 
 ### 5.3 Concurrent IGRA operations
 
-| Lock | Protects | Held by |
-|---|---|---|
-| Project lock: an operating-system lock on `.igra/lock` | Snapshot files in this project | `create`, `delete`: exclusive. `restore`, `diff`: shared |
-| Database-level coordination: mechanism to be established by the ticket 1.4 prototype | The target database, across all projects using that server | `create` and `restore` |
+| Lock | Protects | `create` | `delete` | `restore` | `diff` |
+|---|---|---|---|---|---|
+| **Project lock:** operating-system lock (`flock`) on `.igra/lock` | Snapshot files in this project | Exclusive | Exclusive | Shared | Shared |
+| **Database lock:** PostgreSQL advisory lock inside the target database | The target database, across all projects | Shared | — | Exclusive | — |
 
-- A conflict fails immediately with a message naming the conflicting resource. IGRA does not queue or wait.
-- Both are released by the operating system or PostgreSQL if IGRA crashes, so there are no stale locks to clean up.
-- The project lock alone is not enough: two projects can target the same database, and each would hold only its own lock.
-- `list` and `show` take no lock. They only ever see complete snapshots (§5.2).
+`init`, `status`, `list` and `show` take no lock.
 
-**Requirements for the database-level mechanism:**
+**Rules**
 
-| Requirement | Detail |
+- Locks are taken after confirmation, always in the same order: project lock, then database lock. They are released in reverse order, on success, failure and Ctrl-C.
+- A lock is never waited for. A conflict fails immediately with exit `1`, and nothing has changed. Together with the fixed order, this rules out deadlocks between IGRA operations.
+- If IGRA is killed, the operating system and PostgreSQL release the locks. Child processes do not inherit the project lock.
+
+**Project lock file**
+
+- It follows the rules in §5.1: opened without following links, refused if it is a link or not a regular file. It is only created or opened for reading, never written, so a hard link to another file is harmless.
+- After locking, IGRA checks that `.igra/lock` is still the file it locked. IGRA never deletes the file.
+
+**Database lock**
+
+- It is taken inside the target database. PostgreSQL therefore identifies the database, whatever host name, socket or role was used to connect.
+- It lasts exactly as long as its session. `create` uses the connection it already has; `restore` keeps one open for the whole operation.
+- Ownership is checked again before the result of a capture is accepted and before the swap begins. A session cannot lose the lock and regain it unnoticed, so a successful check covers the whole time since the lock was taken.
+- A lock in the `postgres` maintenance database was rejected: it would require `create` to have access it does not need today.
+
+**Permissions**
+
+| Command | Needed for coordination |
 |---|---|
-| Conflicts | A restore excludes every other restore and every capture of the same database, from any project. Captures may run together |
-| Survives the swap | Protection must hold while the target's sessions are terminated and the database is renamed |
-| No new permissions | It must not require privileges or database access that `create` or `restore` does not already need. If that proves impossible, the design is reviewed before it is implemented |
+| `create` | Nothing new |
+| `restore` | `CONNECT` on the target database and one free connection slot. Without them it exits `3` before changing anything |
 
-PostgreSQL advisory locks are the leading candidate, with an open problem: they are local to one database. A lock taken in the target is lost when its sessions are terminated for the swap, while a lock taken in the `postgres` maintenance database would require `create` to have access it does not need today. Ticket 1.4 prototypes the options and presents a design for approval before implementation.
+**Lost network connections**
+
+The lock session asks the server to give up on a lost connection after about 60 seconds: TCP keepalives cover an idle connection, and `tcp_user_timeout` covers one with unacknowledged data. It also turns off PostgreSQL's idle-session timeouts for itself.
+
+| Limitation | Effect |
+|---|---|
+| The server's platform or version lacks one of these settings (`tcp_user_timeout` needs PostgreSQL 12 and a platform such as Linux) | The server's own defaults apply, and release can take from minutes to hours |
+| The settings apply to the server side only | IGRA itself may take longer to notice the lost connection. It then fails at its next ownership check |
+| Unix socket connections | The settings do not apply and are not needed |
+
+**Unsupported environments**
+
+- Proxies that share sessions between clients, such as PgBouncer in transaction or statement mode. Connect directly.
+- Network filesystems for the project directory, where file locks may be unreliable or refused.
+- Capturing from a replica while restoring its primary. They do not share locks.
+- Other tools. These locks coordinate IGRA operations only.
+- Native Windows (§15.1).
+
+Deleting `.igra/lock` by hand while an operation runs removes the protection for that project.
 
 ---
 
@@ -301,11 +333,24 @@ pg_restore -l (table of contents)     pg_restore -l (table of contents)
 Connection A                              Connection B
 ────────────                              ────────────
 BEGIN
-ALTER DATABASE target RENAME TO previous  terminate the target's sessions
-  (blocks new connections while it waits)   until the rename proceeds
+ALTER DATABASE target RENAME TO previous  wait until A holds PostgreSQL's lock
+  (takes PostgreSQL's lock on the         confirm IGRA's database lock  (1)
+   database, which blocks new             terminate all other sessions
+   connections, then waits for            when none is left: confirm    (2)
+   the remaining sessions)                release IGRA's lock, last
 ALTER DATABASE scratch RENAME TO target
-COMMIT
+COMMIT, only if (1) and (2) succeeded
 ```
+
+**Lock handoff.** Terminating the target's sessions would also end the session that holds IGRA's database lock (§5.3). The order above hands protection over without a gap:
+
+| Interval | Protected by |
+|---|---|
+| Until A holds PostgreSQL's lock on the database | IGRA's database lock |
+| From then until confirmation (2) | Both |
+| From confirmation (2) until commit | PostgreSQL's lock. No session is left in the target, and none can connect |
+
+One confirmation would not be enough: it says nothing about the time after it. Confirmation (2) happens in the same session as (1), when it is the only session left, and a session holds its lock without interruption as long as it lives. The lock was therefore held from the start of the restore until nobody else could use the target. If either confirmation fails or never happens, including when the rename completes before IGRA has confirmed anything, the transaction is rolled back and the target is untouched.
 
 | Property | Why |
 |---|---|
@@ -314,7 +359,7 @@ COMMIT
 | Connections are not disabled with `ALLOW_CONNECTIONS false` | That must be committed separately, so a crash could leave the target unreachable |
 | The wait is limited | A session IGRA may not terminate, such as a superuser's, makes the restore fail with the target untouched |
 
-Tested on PostgreSQL 14 with 8 clients reconnecting continuously: terminating first succeeded in 5 of 8 swaps; this design succeeded in 8 of 8, taking at most 0.12 s.
+Prototyped on PostgreSQL 14 with reconnecting clients and competing captures and restores: no conflict in 376 swaps, each taking at most 0.14 s. Releasing the lock before the rename caused 289 conflicts in 110 swaps. Confirmation (2) was added after the prototype and is verified in ticket 1.2.
 
 The previous database is kept as `<target>_prev_<timestamp>_<suffix>`, with the target part shortened so the whole name fits PostgreSQL's 63-byte limit. IGRA reports the name and how to remove it, and never deletes it automatically.
 
@@ -402,6 +447,8 @@ The current code does not meet this boundary: several engine modules import the 
 | Schema changes during capture, or tables cannot be locked | Capture is discarded, user asked to retry (§7.1) |
 | Capture is interrupted | Nothing appears as a snapshot (§5.2) |
 | Another IGRA operation conflicts | Fails immediately, nothing changed (§5.3) |
+| The database lock is lost during a capture | Capture is discarded |
+| The database lock is lost during a restore | Restore stops before the swap commits, target untouched |
 | Invalid or unsafe snapshot name or path | Rejected, nothing changed (§5.1) |
 | Named snapshot does not exist | Reported, nothing changed |
 | Snapshot metadata or checksum file missing or invalid | Reported as an integrity failure, no traceback |

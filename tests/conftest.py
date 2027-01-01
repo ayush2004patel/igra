@@ -20,6 +20,7 @@ from tests.pg_server import (
     UnsafeServerError,
     database_config,
     disposable_server,
+    find_server_bindir,
 )
 
 
@@ -48,6 +49,17 @@ def pg_server(_session_server):
     except UnsafeServerError as exc:
         pytest.fail(str(exc), pytrace=False)
     return _session_server
+
+
+@pytest.fixture(scope="module")
+def private_server():
+    """A separate private cluster, for tests that change server-wide state."""
+    try:
+        find_server_bindir()
+    except UnsafeServerError as exc:
+        pytest.skip(str(exc))
+    with disposable_server({}) as server:
+        yield server
 
 
 @pytest.fixture

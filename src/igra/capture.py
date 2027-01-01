@@ -11,10 +11,11 @@ import os
 
 import psycopg
 
-from igra.adapter.postgres import DumpError, dump_database
+from igra.adapter.postgres import DatabaseLock, DumpError, database_lock, dump_database
 from igra.config import DatabaseConfig
 from igra.files import UnsafePathError
 from igra.integrity import build_integrity_record, save_integrity_record
+from igra.locks import project_lock
 from igra.metadata import SnapshotMetadata, build_metadata, save_metadata
 from igra.storage import (
     CHECKSUM_FILE_NAME,
@@ -53,7 +54,21 @@ def create_snapshot(
     snapshot directory is deleted before the error is raised - the
     project directory is never left with a misleadingly "complete"
     but actually broken snapshot.
+
+    Raises LockError, before creating anything, if a conflicting operation
+    is running in this project or on this database.
     """
+    with project_lock(exclusive=True), database_lock(conn, exclusive=False) as lock:
+        return _create_locked_snapshot(name, config, password, conn, lock)
+
+
+def _create_locked_snapshot(
+    name: str,
+    config: DatabaseConfig,
+    password: str,
+    conn: psycopg.Connection,
+    lock: DatabaseLock,
+) -> SnapshotMetadata:
     try:
         create_snapshot_directory(name)
     except SnapshotAlreadyExistsError as exc:
@@ -61,7 +76,7 @@ def create_snapshot(
 
     try:
         with open_snapshot(name) as snapshot:
-            return _fill_snapshot(name, snapshot, config, password, conn)
+            return _fill_snapshot(name, snapshot, config, password, conn, lock)
     except SnapshotNotFoundError as exc:
         raise CaptureError(f"Snapshot capture failed: {exc}") from exc
 
@@ -72,6 +87,7 @@ def _fill_snapshot(
     config: DatabaseConfig,
     password: str,
     conn: psycopg.Connection,
+    lock: DatabaseLock,
 ) -> SnapshotMetadata:
     try:
         dump_target = snapshot.create(DUMP_FILE_NAME)
@@ -87,6 +103,7 @@ def _fill_snapshot(
 
         integrity_record = build_integrity_record(snapshot.open(DUMP_FILE_NAME))
         save_integrity_record(integrity_record, snapshot.create(CHECKSUM_FILE_NAME))
+        lock.require_held()
         require_in_place(name, snapshot)
 
     except UnsafePathError:
