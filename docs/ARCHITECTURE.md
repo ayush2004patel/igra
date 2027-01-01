@@ -126,7 +126,7 @@ A rejected name changes nothing on disk or in any database.
 
 - A snapshot is built in a hidden temporary directory under `.igra/snapshots` and renamed into place only when all three files are complete. An interrupted capture therefore never appears as a snapshot and never blocks its name.
 - Hidden temporary directories are ignored by every command. `create` removes leftovers while it holds the exclusive project lock.
-- Directories are created with mode `0700` and files with `0600`, whatever the umask. Permissions of existing snapshots are not changed silently.
+- Directories are created with mode `0700` and files with `0600`, whatever the umask. Permissions of existing snapshots are not changed silently; `chmod -R go-rwx .igra` corrects them.
 
 ### 5.3 Concurrent IGRA operations
 
@@ -223,7 +223,7 @@ The dump and the row counts must describe the same moment, or the snapshot can f
 1. List the tables, then open a `REPEATABLE READ`, read-only transaction and lock them in `ACCESS SHARE` mode, with a time limit. The locks are taken before the transaction's snapshot, so a `TRUNCATE` or table rewrite cannot slip in between.
 2. Export the transaction's snapshot and check that the table list still matches the locked tables.
 3. Run `pg_dump --snapshot=<exported snapshot>` and count rows in the same transaction.
-4. Compare the schema from before and after the dump. This catches changes to objects that table locks do not cover, such as functions and views.
+4. Compare the schema catalogs from before and after the dump, by row count and transaction IDs. This catches changes to objects that table locks do not cover, such as functions and views. Temporary objects and materialized view refreshes are ignored.
 
 Ordinary reads and writes continue during a capture. Concurrent DDL is never captured silently:
 
@@ -233,7 +233,7 @@ Ordinary reads and writes continue during a capture. Concurrent DDL is never cap
 | The schema changed during capture | Capture is discarded and the user is asked to retry |
 | DDL is attempted on a locked table | It waits for the capture to finish |
 
-Sharing one snapshot between `pg_dump` and the row counts has been verified. The locking and schema-comparison steps have not; ticket 2.1 starts by prototyping them.
+`pg_dump` also limits how long it waits for a lock. Otherwise a schema change that waits for the capture could block `pg_dump`, and both would wait forever.
 
 ---
 
@@ -372,9 +372,9 @@ Restore returns the database's *contents* to the snapshot. It keeps the target's
 | Kept from the target | When applied |
 |---|---|
 | Encoding, collation, character type, locale provider, tablespace | When the scratch database is created |
-| Owner, privileges, connection limit, comment, per-database and per-role-in-database settings | After validation, before the swap |
+| Owner, privileges, connection limit, comment, per-database and per-role-in-database settings | After validation, in the swap's transaction |
 
-Settings are applied after validation because some of them, such as a read-only default, would otherwise block the restore itself. If any of them cannot be read or applied, the restore stops and the target is untouched.
+Settings are applied after validation because some of them, such as a read-only default, would otherwise block the restore itself. IGRA reads them back and compares them, and compares again once the target is locked, so a permission revoked meanwhile is not lost. If any of them cannot be read, applied or confirmed, the restore stops and the target is untouched. For example, only a superuser can restore a database with a superuser-only setting. Who granted a privilege is not kept; the owner becomes the grantor.
 
 Ownership and privileges of objects *inside* the database come from the snapshot. If the connecting role cannot assign an owner, the restore fails with the role named; ownership is never dropped silently.
 

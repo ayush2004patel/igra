@@ -6,6 +6,7 @@ never construct SQL or call psycopg directly - everything goes through here.
 
 from __future__ import annotations
 
+import csv
 import os
 import subprocess
 import time
@@ -279,6 +280,89 @@ def get_table_row_counts(conn: psycopg.Connection) -> list[TableRowCount]:
     return results
 
 
+# The catalogs that describe the schema. Rows of temporary objects, which
+# sessions create all the time, are left out, and so is the storage of
+# materialized views and indexes, which a refresh replaces.
+_NOT_TEMPORARY = (
+    "NOT IN (SELECT oid FROM pg_namespace WHERE nspname ~ '^pg_(toast_)?temp_')"
+)
+_RELATIONS = f"(SELECT oid FROM pg_class WHERE relnamespace {_NOT_TEMPORARY} AND relkind <> 't')"
+_SCHEMA_CATALOGS = {
+    "pg_class": f"relkind NOT IN ('t', 'i', 'I', 'm') AND relnamespace {_NOT_TEMPORARY}",
+    "pg_attribute": f"attrelid IN {_RELATIONS}",
+    "pg_attrdef": f"adrelid IN {_RELATIONS}",
+    "pg_index": f"indrelid IN {_RELATIONS}",
+    "pg_rewrite": f"ev_class IN {_RELATIONS}",
+    "pg_trigger": f"tgrelid IN {_RELATIONS}",
+    "pg_policy": f"polrelid IN {_RELATIONS}",
+    "pg_inherits": f"inhrelid IN {_RELATIONS}",
+    "pg_constraint": f"connamespace {_NOT_TEMPORARY}",
+    "pg_type": f"typnamespace {_NOT_TEMPORARY}",
+    "pg_proc": f"pronamespace {_NOT_TEMPORARY}",
+    "pg_namespace": f"oid {_NOT_TEMPORARY}",
+} | dict.fromkeys(
+    (
+        "pg_aggregate", "pg_cast", "pg_collation", "pg_default_acl", "pg_enum",
+        "pg_event_trigger", "pg_extension", "pg_operator", "pg_statistic_ext",
+    ),
+    "true",
+)  # fmt: skip
+
+
+def _schema_version(conn: psycopg.Connection) -> list[tuple]:
+    """A value that changes whenever the schema does.
+
+    Every change to a catalog writes rows with a newer transaction ID, so
+    the number of rows and the sum of their IDs cannot both stay the same.
+    """
+    query = " UNION ALL ".join(
+        f"SELECT '{name}', count(*), sum(xmin::text::bigint) FROM {name} WHERE {condition}"
+        for name, condition in _SCHEMA_CATALOGS.items()
+    )
+    return sorted(conn.execute(query).fetchall())
+
+
+@contextmanager
+def consistent_view(
+    conn: psycopg.Connection, config: DatabaseConfig, password: str
+) -> Iterator[str]:
+    """Freeze what conn sees, and yield the snapshot ID that shares it with pg_dump.
+
+    Per ARCHITECTURE.md section 7.1. Writes by others continue. Raises
+    DumpError, at the start or at the end, if the schema changed meanwhile.
+    """
+    changed = "The database schema changed during the capture. Try again."
+    try:
+        with conn.transaction():
+            tables = list_user_tables(conn)
+        with conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            conn.execute("SET LOCAL lock_timeout = '10s'")
+            conn.execute("SET LOCAL statement_timeout = 0")
+            # Before the first query, which is what fixes the view: a table
+            # truncated or rewritten after that would look empty.
+            for table in tables:
+                conn.execute(
+                    sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(sql.Identifier(*table))
+                )
+            row = conn.execute("SELECT pg_export_snapshot()").fetchone()
+            assert row is not None
+            if list_user_tables(conn) != tables:
+                raise DumpError(changed)
+            before = _schema_version(conn)
+            yield row[0]
+            # Seen from a new connection, since this one's view is frozen.
+            with connect(config, password) as other:
+                if _schema_version(other) != before:
+                    raise DumpError(changed)
+    except psycopg.errors.LockNotAvailable as exc:
+        raise DumpError(f"A table is locked by another session: {exc}") from exc
+    except (psycopg.errors.UndefinedTable, psycopg.errors.InvalidSchemaName) as exc:
+        raise DumpError(changed) from exc
+    except (psycopg.Error, ConnectionError_) as exc:
+        raise DumpError(str(exc)) from exc
+
+
 def get_pg_dump_version() -> str:
     """Return the version string of the pg_dump binary on PATH."""
     try:
@@ -294,9 +378,14 @@ def get_pg_dump_version() -> str:
 
 
 def dump_database(
-    config: DatabaseConfig, password: str, output_path: Path | BinaryIO
+    config: DatabaseConfig,
+    password: str,
+    output_path: Path | BinaryIO,
+    snapshot_id: str | None = None,
 ) -> None:
     """Run `pg_dump -Fc` against the configured database, writing to output_path.
+
+    With snapshot_id, from consistent_view, it dumps exactly that view.
 
     Per ARCHITECTURE.md section 6: custom format (-Fc), not plain SQL.
     Per ARCHITECTURE.md section 13: on failure, the caller is responsible
@@ -315,7 +404,12 @@ def dump_database(
         "pg_dump",
         "-Fc",
         "-d", _client_target(config, config.dbname),
+        # A schema change can wait for consistent_view's locks while pg_dump
+        # waits behind it; only a time limit ends that.
+        "--lock-wait-timeout=10s",
     ]
+    if snapshot_id is not None:
+        cmd.append(f"--snapshot={snapshot_id}")
 
     try:
         with open_binary(output_path, "wb") as output:
@@ -354,10 +448,11 @@ class SwapUnknownError(Exception):
 def create_database(
     config: DatabaseConfig, password: str, new_dbname: str
 ) -> None:
-    """Create a new, empty database on the same server as config.dbname.
+    """Create a new, empty database like config.dbname on the same server.
 
     Used to create the scratch database for restore (ARCHITECTURE.md
-    section 10). Connects to the server's default 'postgres' maintenance
+    section 10). It gets the encoding, locale and tablespace of
+    config.dbname, which cannot be changed later. Connects to the server's default 'postgres' maintenance
     database to issue CREATE DATABASE, since you cannot create a database
     while connected to it.
     """
@@ -365,7 +460,11 @@ def create_database(
         with connect(_maintenance(config), password) as conn:
             conn.autocommit = True
             with conn.cursor() as cur:
-                cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(new_dbname)))
+                cur.execute(
+                    sql.SQL("CREATE DATABASE {} TEMPLATE template0 {}").format(
+                        sql.Identifier(new_dbname), _creation_options(conn, config.dbname)
+                    )
+                )
     except ConnectionError_ as exc:
         raise RestoreError(f"Could not create scratch database: {exc}") from exc
     except psycopg.Error as exc:
@@ -444,6 +543,130 @@ def restore_database(
         )
 
 
+def _creation_options(conn: psycopg.Connection, dbname: str) -> sql.Composable:
+    """CREATE DATABASE options for the properties that are fixed at creation."""
+    row = conn.execute(
+        "SELECT to_jsonb(d), pg_encoding_to_char(d.encoding), "
+        "CASE WHEN d.dattablespace <> t.dattablespace THEN s.spcname END "
+        "FROM pg_database d JOIN pg_tablespace s ON s.oid = d.dattablespace, pg_database t "
+        "WHERE d.datname = %s AND t.datname = 'template0'",
+        (dbname,),
+    ).fetchone()
+    if row is None:
+        raise RestoreError(f"Database '{dbname}' does not exist.")
+    database, encoding, tablespace = row
+    # The locale provider exists since PostgreSQL 15; its columns vary.
+    provider = {"c": "libc", "i": "icu", "b": "builtin"}.get(database.get("datlocprovider"))
+    locale = database.get("datlocale") or database.get("daticulocale")
+    values = {
+        "ENCODING": encoding,
+        "LC_COLLATE": database["datcollate"],
+        "LC_CTYPE": database["datctype"],
+        "LOCALE_PROVIDER": provider,
+        "ICU_LOCALE": locale if provider == "icu" else None,
+        "ICU_RULES": database.get("daticurules"),
+        "BUILTIN_LOCALE": locale if provider == "builtin" else None,
+    }
+    options = [
+        sql.SQL("{} {}").format(sql.SQL(name), sql.Literal(value))
+        for name, value in values.items()
+        if value is not None
+    ]
+    if tablespace is not None:  # naming even the default one needs a privilege
+        options.append(sql.SQL("TABLESPACE {}").format(sql.Identifier(tablespace)))
+    return sql.SQL(" ").join(options)
+
+
+# Settings whose stored value is a list of quoted names.
+_NAME_LIST_SETTINGS = {
+    "local_preload_libraries",
+    "search_path",
+    "session_preload_libraries",
+    "temp_tablespaces",
+}
+
+
+@dataclass
+class _DatabaseSettings:
+    """The configuration a restore keeps, per ARCHITECTURE.md section 10.2."""
+
+    owner: str
+    connection_limit: int
+    comment: str | None
+    privileges: list[tuple[str | None, str, bool]] | None  # None: never changed
+    settings: list[tuple[str | None, str]]  # (role, "name=value")
+
+
+def _read_settings(conn: psycopg.Connection, dbname: str) -> _DatabaseSettings:
+    row = conn.execute(
+        "SELECT oid, pg_get_userbyid(datdba), datconnlimit, "
+        "shobj_description(oid, 'pg_database'), datacl IS NULL "
+        "FROM pg_database WHERE datname = %s",
+        (dbname,),
+    ).fetchone()
+    if row is None:
+        raise RestoreError(f"Database '{dbname}' does not exist.")
+    oid, owner, connection_limit, comment, default_privileges = row
+    # Who granted a privilege is not kept; it does not affect access.
+    privileges = conn.execute(
+        "SELECT DISTINCT CASE WHEN a.grantee <> 0 THEN pg_get_userbyid(a.grantee) END, "
+        "a.privilege_type, a.is_grantable FROM pg_database d, aclexplode(d.datacl) a "
+        "WHERE d.oid = %s ORDER BY 1, 2, 3",
+        (oid,),
+    ).fetchall()
+    settings = conn.execute(
+        "SELECT CASE WHEN setrole <> 0 THEN pg_get_userbyid(setrole) END, unnest(setconfig) "
+        "FROM pg_db_role_setting WHERE setdatabase = %s ORDER BY 1, 2",
+        (oid,),
+    ).fetchall()
+    return _DatabaseSettings(
+        owner, connection_limit, comment, None if default_privileges else privileges, settings
+    )
+
+
+def _copy_settings(conn: psycopg.Connection, source: str, destination: str) -> None:
+    """Give destination the settings and permissions of source, or raise."""
+    wanted = _read_settings(conn, source)
+    database = sql.Identifier(destination)
+
+    def run(statement: str, *parts: sql.Composable) -> None:
+        conn.execute(sql.SQL(statement).format(database, *parts))
+
+    if wanted.owner != _read_settings(conn, destination).owner:
+        run("ALTER DATABASE {} OWNER TO {}", sql.Identifier(wanted.owner))
+    if wanted.privileges is not None:
+        run("REVOKE ALL ON DATABASE {} FROM PUBLIC, {}", sql.Identifier(wanted.owner))
+        for grantee, privilege, grantable in wanted.privileges:
+            run(
+                "GRANT {1} ON DATABASE {0} TO {2}" + (" WITH GRANT OPTION" if grantable else ""),
+                sql.SQL(privilege),
+                sql.SQL("PUBLIC") if grantee is None else sql.Identifier(grantee),
+            )
+    if wanted.connection_limit != -1:
+        run("ALTER DATABASE {} CONNECTION LIMIT {}", sql.Literal(wanted.connection_limit))
+    if wanted.comment is not None:
+        run("COMMENT ON DATABASE {} IS {}", sql.Literal(wanted.comment))
+    for role, setting in wanted.settings:
+        name, _, value = setting.partition("=")
+        values = [value]
+        if name.lower() in _NAME_LIST_SETTINGS:
+            values = next(csv.reader([value], skipinitialspace=True), [""])
+        assignment = (
+            sql.SQL(".").join(sql.Identifier(part) for part in name.split(".")),
+            sql.SQL(", ").join(sql.Literal(item) for item in values),
+        )
+        if role is None:
+            run("ALTER DATABASE {} SET {} TO {}", *assignment)
+        else:
+            run("ALTER ROLE {3} IN DATABASE {0} SET {1} TO {2}", *assignment, sql.Identifier(role))
+    _require_same_settings(conn, source, destination)
+
+
+def _require_same_settings(conn: psycopg.Connection, source: str, destination: str) -> None:
+    if _read_settings(conn, source) != _read_settings(conn, destination):
+        raise RestoreError("The database's settings and permissions could not be copied exactly.")
+
+
 def swap_databases(
     config: DatabaseConfig,
     password: str,
@@ -453,6 +676,7 @@ def swap_databases(
 ) -> None:
     """Give the target's name to the scratch database, in one transaction.
 
+    The scratch database first gets the target's settings and permissions.
     The original database is kept as previous_dbname. Per ARCHITECTURE.md
     section 10.1: on return, the swap is committed. Any exception other than
     SwapUnknownError means that the target is unchanged.
@@ -470,6 +694,7 @@ def swap_databases(
             ).fetchone()
             assert row is not None
             xid, target_oid, scratch_oid = row
+            _copy_settings(conn, target, scratch_dbname)
             # This waits until no session is left in the target, including
             # the one holding the lock. PostgreSQL gives up after 5 seconds.
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -485,6 +710,8 @@ def swap_databases(
                     conn.cancel()
                     raise
                 rename.result()
+            # They may have been changed while the rename was waiting.
+            _require_same_settings(conn, previous_dbname, scratch_dbname)
             conn.execute(_rename(scratch_dbname, target))
             commit_sent = True
             conn.commit()

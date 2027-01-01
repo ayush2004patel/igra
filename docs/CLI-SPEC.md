@@ -191,6 +191,8 @@ If the snapshots were made by different `pg_dump` versions, a warning is shown.
 
 **Exit codes used:** `0` (diff computed successfully, whether or not differences exist), `1` (a named snapshot does not exist, or conflicting operation), `2` (invalid or unsafe name), `3` (not initialized), `4` (snapshot files missing or corrupted)
 
+**Limitation in v0.1.1:** only added or removed tables, views, sequences, indexes, primary keys and unique constraints, and row counts, are reported. Other objects (such as functions, triggers, foreign keys, check constraints, types and materialized views) and changed definitions are not, so "No differences found" does not mean that the snapshots are identical. Tickets 3.1 and 3.2 address this.
+
 ---
 
 ## 11. `igra snapshot restore <name>`

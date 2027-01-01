@@ -23,7 +23,6 @@ from igra.restore import restore_snapshot
 from igra.storage import (
     DUMP_FILE_NAME,
     METADATA_FILE_NAME,
-    create_snapshot_directory,
     delete_snapshot_directory,
     open_snapshot,
     snapshot_dir,
@@ -34,7 +33,7 @@ from igra.storage import (
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    create_snapshot_directory("s")
+    snapshot_dir("s").mkdir(parents=True)
     (snapshot_dir("s") / DUMP_FILE_NAME).write_bytes(b"original")
     return tmp_path
 
@@ -144,10 +143,11 @@ def test_capture_fails_if_its_directory_was_moved(
     real_dump = igra.capture.dump_database
 
     def move_then_dump(*args):
-        snapshot_dir("s").rename(tmp_path / "elsewhere")
+        (unfinished,) = snapshots_root().iterdir()
+        unfinished.rename(tmp_path / "elsewhere")
         if replaced:
-            snapshot_dir("s").mkdir()
-            (snapshot_dir("s") / "somebody-elses").write_text("precious")
+            unfinished.mkdir()
+            (unfinished / "somebody-elses").write_text("precious")
         if fails:
             raise igra.capture.DumpError("simulated")
         return real_dump(*args)
@@ -159,7 +159,8 @@ def test_capture_fails_if_its_directory_was_moved(
     ):
         create_snapshot("s", test_db_config, test_db_password, conn)
     if replaced:
-        assert (snapshot_dir("s") / "somebody-elses").read_text() == "precious"
+        (unfinished,) = snapshots_root().iterdir()
+        assert (unfinished / "somebody-elses").read_text() == "precious"
 
 
 def test_delete_refuses_a_directory_swapped_in_after_the_checks(project, monkeypatch):

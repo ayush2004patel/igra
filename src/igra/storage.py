@@ -19,13 +19,14 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO
 
 from igra.config import IGRA_DIR_NAME
-from igra.files import UnsafePathError, is_symlink, open_directory, open_file
+from igra.files import PRIVATE_DIR, UnsafePathError, is_symlink, open_directory, open_file
 
 SNAPSHOTS_DIR_NAME = "snapshots"
 DUMP_FILE_NAME = "dump.pgcustom"
@@ -33,6 +34,7 @@ METADATA_FILE_NAME = "metadata.json"
 CHECKSUM_FILE_NAME = "checksum.sha256"
 
 _NEW_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+_UNFINISHED_NAME = re.compile(r"\.tmp-[0-9a-f]{12}")  # never a valid new name
 _MAX_NAME_BYTES = 255  # one path component, on Linux and macOS
 
 
@@ -185,27 +187,45 @@ def list_snapshot_names(project_dir: Path | None = None) -> list[str]:
     """Return every snapshot name, including links, which open_snapshot refuses."""
     try:
         with _open_root(project_dir) as root_fd, os.scandir(root_fd) as entries:
-            return sorted(e.name for e in entries if e.is_symlink() or e.is_dir())
+            return sorted(
+                e.name
+                for e in entries
+                if (e.is_symlink() or e.is_dir()) and not _UNFINISHED_NAME.fullmatch(e.name)
+            )
     except FileNotFoundError:
         return []
 
 
-def create_snapshot_directory(name: str, project_dir: Path | None = None) -> Path:
-    """Create an empty snapshot directory for `name`.
+def create_unfinished_snapshot(name: str, project_dir: Path | None = None) -> str:
+    """Create a hidden directory in which to build snapshot `name`.
 
-    Raises SnapshotAlreadyExistsError if the name is already taken.
-    The caller (capture.py, Step 10) is responsible for populating the
-    three files and for calling delete_snapshot_directory on failure.
+    Returns the directory's own name. It becomes the snapshot only through
+    publish_snapshot, so an interrupted capture never looks like one. Also
+    removes what killed captures left behind: the caller must hold the
+    exclusive project lock. Raises SnapshotAlreadyExistsError if the name is
+    taken.
     """
     validate_new_snapshot_name(name)
     with _open_root(project_dir, create=True) as root_fd:
-        try:
-            os.mkdir(name, dir_fd=root_fd)
-        except FileExistsError as exc:
-            raise SnapshotAlreadyExistsError(
-                f"A snapshot named '{name}' already exists."
-            ) from exc
-    return snapshot_dir(name, project_dir)
+        if name in os.listdir(root_fd):
+            raise SnapshotAlreadyExistsError(f"A snapshot named '{name}' already exists.")
+        for entry in os.listdir(root_fd):
+            if _UNFINISHED_NAME.fullmatch(entry):
+                with suppress(UnsafePathError, SnapshotNotFoundError, OSError):
+                    delete_snapshot_directory(entry, project_dir)
+        unfinished = f".tmp-{uuid.uuid4().hex[:12]}"
+        os.mkdir(unfinished, PRIVATE_DIR, dir_fd=root_fd)
+    return unfinished
+
+
+def publish_snapshot(
+    unfinished: str, name: str, snapshot: SnapshotFiles, project_dir: Path | None = None
+) -> None:
+    """Give a complete snapshot its name, in one step."""
+    require_in_place(unfinished, snapshot, project_dir)
+    with _open_root(project_dir) as root_fd:
+        os.rename(unfinished, name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+    require_in_place(name, snapshot, project_dir)
 
 
 def delete_snapshot_directory(name: str, project_dir: Path | None = None) -> None:

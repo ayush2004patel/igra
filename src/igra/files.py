@@ -15,6 +15,10 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO
 
+# Snapshots contain the database's data, so only the owner may read them.
+PRIVATE_DIR = 0o700
+PRIVATE_FILE = 0o600
+
 
 class UnsafePathError(Exception):
     """A name or path could lead outside the snapshot directory."""
@@ -29,7 +33,7 @@ def is_symlink(name: str, dir_fd: int) -> bool:
 
 def _open_no_follow(name: str, flags: int, dir_fd: int) -> int:
     try:
-        return os.open(name, flags | os.O_NOFOLLOW, 0o666, dir_fd=dir_fd)
+        return os.open(name, flags | os.O_NOFOLLOW, PRIVATE_FILE, dir_fd=dir_fd)
     except OSError as exc:
         # The error for a link differs between platforms, so look instead.
         if is_symlink(name, dir_fd):
@@ -45,7 +49,7 @@ def open_directory(base: Path, *parts: str, create: bool = False) -> Iterator[in
         for part in parts:
             if create:
                 with suppress(FileExistsError):
-                    os.mkdir(part, dir_fd=fd)
+                    os.mkdir(part, PRIVATE_DIR, dir_fd=fd)
             child = _open_no_follow(part, os.O_RDONLY | os.O_DIRECTORY, fd)
             os.close(fd)
             fd = child

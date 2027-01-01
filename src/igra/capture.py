@@ -11,7 +11,13 @@ import os
 
 import psycopg
 
-from igra.adapter.postgres import DatabaseLock, DumpError, database_lock, dump_database
+from igra.adapter.postgres import (
+    DatabaseLock,
+    DumpError,
+    consistent_view,
+    database_lock,
+    dump_database,
+)
 from igra.config import DatabaseConfig
 from igra.files import UnsafePathError
 from igra.integrity import build_integrity_record, save_integrity_record
@@ -25,9 +31,10 @@ from igra.storage import (
     SnapshotFiles,
     SnapshotMovedError,
     SnapshotNotFoundError,
-    create_snapshot_directory,
+    create_unfinished_snapshot,
     delete_snapshot_directory,
     open_snapshot,
+    publish_snapshot,
     require_in_place,
 )
 
@@ -44,16 +51,9 @@ def create_snapshot(
 ) -> SnapshotMetadata:
     """Capture the current database state as a new named snapshot.
 
-    Stages, per ARCHITECTURE.md section 4:
-        1. Create snapshot directory (fails fast if name collides)
-        2. pg_dump -Fc -> dump.pgcustom
-        3. Build and save metadata.json
-        4. Compute and save checksum.sha256
-
-    On failure at any stage after directory creation, the partial
-    snapshot directory is deleted before the error is raised - the
-    project directory is never left with a misleadingly "complete"
-    but actually broken snapshot.
+    Per ARCHITECTURE.md sections 5.2 and 7.1: the three files are built in a
+    hidden directory that gets the snapshot's name only once all of them are
+    complete. On failure or Ctrl-C it is deleted.
 
     Raises LockError, before creating anything, if a conflicting operation
     is running in this project or on this database.
@@ -70,15 +70,31 @@ def _create_locked_snapshot(
     lock: DatabaseLock,
 ) -> SnapshotMetadata:
     try:
-        create_snapshot_directory(name)
+        unfinished = create_unfinished_snapshot(name)
     except SnapshotAlreadyExistsError as exc:
         raise CaptureError(str(exc)) from exc
 
     try:
-        with open_snapshot(name) as snapshot:
-            return _fill_snapshot(name, snapshot, config, password, conn, lock)
+        with open_snapshot(unfinished) as snapshot:
+            try:
+                metadata = _fill_snapshot(name, snapshot, config, password, conn)
+                lock.require_held()
+                publish_snapshot(unfinished, name, snapshot)
+            except UnsafePathError:
+                # The directory was replaced; what is there now is not ours to delete.
+                raise
+            except DumpError as exc:
+                note = _discard(unfinished, snapshot)
+                raise CaptureError(f"Snapshot capture failed during dump: {exc}{note}") from exc
+            except Exception as exc:
+                note = _discard(unfinished, snapshot)
+                raise CaptureError(f"Snapshot capture failed: {exc}{note}") from exc
+            except KeyboardInterrupt:
+                _discard(unfinished, snapshot)
+                raise
     except SnapshotNotFoundError as exc:
         raise CaptureError(f"Snapshot capture failed: {exc}") from exc
+    return metadata
 
 
 def _fill_snapshot(
@@ -87,35 +103,19 @@ def _fill_snapshot(
     config: DatabaseConfig,
     password: str,
     conn: psycopg.Connection,
-    lock: DatabaseLock,
 ) -> SnapshotMetadata:
-    try:
-        dump_target = snapshot.create(DUMP_FILE_NAME)
-        dump_database(config, password, dump_target)
-
+    dump_target = snapshot.create(DUMP_FILE_NAME)
+    with consistent_view(conn, config, password) as snapshot_id:
+        dump_database(config, password, dump_target, snapshot_id)
         metadata = build_metadata(
             name=name,
             config=config,
             conn=conn,
             dump_size_bytes=os.fstat(dump_target.fileno()).st_size,
         )
-        save_metadata(metadata, snapshot.create(METADATA_FILE_NAME))
-
-        integrity_record = build_integrity_record(snapshot.open(DUMP_FILE_NAME))
-        save_integrity_record(integrity_record, snapshot.create(CHECKSUM_FILE_NAME))
-        lock.require_held()
-        require_in_place(name, snapshot)
-
-    except UnsafePathError:
-        # The directory was replaced; what is there now is not ours to delete.
-        raise
-    except DumpError as exc:
-        note = _discard(name, snapshot)
-        raise CaptureError(f"Snapshot capture failed during dump: {exc}{note}") from exc
-    except Exception as exc:
-        note = _discard(name, snapshot)
-        raise CaptureError(f"Snapshot capture failed: {exc}{note}") from exc
-
+    save_metadata(metadata, snapshot.create(METADATA_FILE_NAME))
+    integrity_record = build_integrity_record(snapshot.open(DUMP_FILE_NAME))
+    save_integrity_record(integrity_record, snapshot.create(CHECKSUM_FILE_NAME))
     return metadata
 
 

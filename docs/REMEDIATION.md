@@ -13,26 +13,26 @@
 | 0.1 | Isolate the integration tests | M | — | **Done**, approved |
 | 0.2 | Settle the specifications | S | — | **Done**, approved |
 | 1.1 | Contain snapshot paths | S | 0.1, 0.2 | **Done**, approved |
-| 1.4 | Prevent conflicting operations | M | 1.1 | **Done**, approved. Not releasable without 1.2 |
+| 1.4 | Prevent conflicting operations | M | 1.1 | **Done**, approved |
 | 1.2 | Transactional swap and lock handoff | M | 1.4 | **Done**, approved |
 | 1.3 | Accurate outcomes and cleanup | M | 1.2 | **Done**, approved |
-| 2.1 | Consistent capture | M | 1.4 | Not started; starts with a prototype |
-| 2.2 | Preserve database settings | L | 1.3 | Not started |
-| 2.3 | Useful restore output | S | 1.3 | Not started |
-| 2.4 | All-or-nothing snapshot creation | S | 1.1, 2.1 | Not started |
-| 2.5 | Private snapshot files | S | 2.4 | Not started |
+| 2.1 | Consistent capture | M | 1.4 | **Done**, approved |
+| 2.2 | Preserve database settings | L | 1.3 | **Done**, approved |
+| 2.3 | Useful restore output | S | 1.3 | **Done** in part with 1.3; rest deferred to a future release |
+| 2.4 | All-or-nothing snapshot creation | S | 1.1, 2.1 | **Done**, approved |
+| 2.5 | Private snapshot files | S | 2.4 | **Done**, approved |
 | 2.6 | Safe identifiers and passwords | S | 1.2 | **Done**, approved |
-| 2.7 | Version warning | S | 0.2 | Not started |
-| 3.1 | Complete object detection | M | 0.1 | Not started |
-| 3.2a | Definition comparison prototype | S | 3.1 | Not started |
-| 3.2 | Report changed definitions | M | 3.2a approved | Blocked on 3.2a |
-| 3.3 | Exit codes and corrupt files | S | 1.3 | Not started |
-| 4.1 | Minimal adapter boundary | M | Milestones 1–3 | Not started |
-| 4.2 | CI coverage and lock file | S | 0.1 | Not started |
-| 4.3 | Documentation and safety audit | S | all fixes | Not started |
-| 4.4 | Package and release v0.1.1 | S | everything above | Not started; decision D3 |
+| 2.7 | Version warning | S | 0.2 | Deferred to a future release |
+| 3.1 | Complete object detection | M | 0.1 | Deferred to a future release |
+| 3.2a | Definition comparison prototype | S | 3.1 | Deferred to a future release |
+| 3.2 | Report changed definitions | M | 3.2a approved | Deferred to a future release |
+| 3.3 | Exit codes and corrupt files | S | 1.3 | **Done** in part with 1.3; rest deferred to a future release |
+| 4.1 | Minimal adapter boundary | M | Milestones 1–3 | Deferred to a future release |
+| 4.2 | CI coverage and lock file | S | 0.1 | Deferred to a future release |
+| 4.3 | Documentation and safety audit | S | all fixes | **Done** for the v0.1.1 scope |
+| 4.4 | Package and release v0.1.1 | S | everything above | GitHub release prepared, needs approval; PyPI deferred to a future release |
 
-Work order follows the table. Update this table when a ticket changes state.
+The v0.1.1 scope is closed (D25). Deferred tickets are not required for this release; only a release-blocking issue reopens it.
 
 ---
 
@@ -76,6 +76,7 @@ Work order follows the table. Update this table when a ticket changes state.
 | D22 | A lock is released about 60 seconds after the network is lost, where the server supports it | ARCHITECTURE §5.3 |
 | D23 | The handoff leaves no unprotected interval and never relies on a single confirmation | ARCHITECTURE §10.1 |
 | D24 | Tickets 1.4 and 1.2 are one safety change. 1.4 is not merged or released without 1.2 | §6 |
+| D25 | v0.1.1 is limited to the essential safety fixes. `diff` keeps its limits, which are documented; macOS, PostgreSQL versions other than 14 and 16, and PyPI are deferred | §6, README |
 
 ---
 
@@ -228,10 +229,10 @@ Work order follows the table. Update this table when a ticket changes state.
 
 ## 6. Release Gates for v0.1.1
 
-- No critical, high or medium finding in §4 is open.
+- No critical finding in §4 is open. Every other open finding is a deferred ticket (D25) and, where users are affected, a known limitation in the README.
 - Tickets 1.4 and 1.2 are both done. They are merged together, never 1.4 alone.
-- Every test required by TESTING §7 exists and passes.
-- CI passes on every supported version.
+- Every test required by TESTING §7 for a finished ticket exists and passes.
+- CI passes.
 - A clean install has been tested.
 - Publishing has been approved.
 
@@ -241,5 +242,4 @@ Work order follows the table. Update this table when a ticket changes state.
 
 | # | Question | Needed by |
 |---|---|---|
-| Q5 | Do the table locks and schema comparison work as designed for capture? Answered by the 2.1 prototype | 2.1 |
 | Q6 | Is definition comparison reliable enough to ship? Answered by 3.2a | 3.2 |
