@@ -186,7 +186,7 @@ def test_restore_that_lost_its_lock_leaves_the_target_untouched(
         raise AssertionError("started the swap without the lock")
 
     monkeypatch.setattr(igra.restore, "validate_restored_database", lose_lock)
-    monkeypatch.setattr(igra.restore, "terminate_connections", must_not_run)
+    monkeypatch.setattr(igra.restore, "swap_databases", must_not_run)
     result = restore_snapshot("base", test_db_config, test_db_password)
     assert (result.failure_stage, result.target_database_state) == ("replacement", "untouched")
     assert databases(test_db_config, test_db_password) == before

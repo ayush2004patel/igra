@@ -14,14 +14,14 @@
 | 0.2 | Settle the specifications | S | — | **Done**, approved |
 | 1.1 | Contain snapshot paths | S | 0.1, 0.2 | **Done**, approved |
 | 1.4 | Prevent conflicting operations | M | 1.1 | **Done**, approved. Not releasable without 1.2 |
-| 1.2 | Transactional swap and lock handoff | M | 1.4 | Not started. Must follow 1.4 directly |
-| 1.3 | Accurate outcomes and cleanup | M | 1.2 | Not started |
+| 1.2 | Transactional swap and lock handoff | M | 1.4 | **Done**, approved |
+| 1.3 | Accurate outcomes and cleanup | M | 1.2 | **Done**, approved |
 | 2.1 | Consistent capture | M | 1.4 | Not started; starts with a prototype |
 | 2.2 | Preserve database settings | L | 1.3 | Not started |
 | 2.3 | Useful restore output | S | 1.3 | Not started |
 | 2.4 | All-or-nothing snapshot creation | S | 1.1, 2.1 | Not started |
 | 2.5 | Private snapshot files | S | 2.4 | Not started |
-| 2.6 | Safe identifiers and passwords | S | 1.2 | Not started |
+| 2.6 | Safe identifiers and passwords | S | 1.2 | **Done**, approved |
 | 2.7 | Version warning | S | 0.2 | Not started |
 | 3.1 | Complete object detection | M | 0.1 | Not started |
 | 3.2a | Definition comparison prototype | S | 3.1 | Not started |
@@ -124,7 +124,7 @@ Work order follows the table. Update this table when a ticket changes state.
 - **Done when:** every unsafe name or link exits `2` and changes nothing; older contained names can still be listed, shown, compared, restored and deleted.
 - **Tests:** TESTING §7, path containment, symbolic links, hard links and filesystem races.
 - **Implementation:** `files.py` opens each directory without following links, and all later access goes through that open directory. Restore gives `pg_restore` the same open file whose checksum it verified.
-- **Left to later tickets:** a snapshot that does not exist still exits `3` (3.3); two restores in the same second collide on the previous-database name (2.6).
+- **Left to later tickets:** a snapshot that does not exist still exits `3` (3.3).
 
 **1.4 Prevent conflicting operations**
 - **Scope:** both locks in ARCHITECTURE §5.3, and the ownership checks in `create` and `restore`. The handoff during the swap belongs to 1.2.
@@ -134,7 +134,7 @@ Work order follows the table. Update this table when a ticket changes state.
 
 **1.2 Transactional swap and lock handoff**
 - **Scope:** ARCHITECTURE §10.1, including the lock handoff. The previous database is still kept.
-- **Why it cannot wait:** until it is done, the restore's own lock ends when the target's sessions are terminated, so the two renames are not protected by it.
+- **Implementation:** `swap_databases` and `DatabaseLock.hand_over` in the adapter.
 - **Done when:** any failure before commit leaves the original database under its own name, restore succeeds with 8 reconnecting clients, and no other IGRA operation ever overlaps the swap.
 - **Tests:** TESTING §7, lock handoff, swap before commit and reconnecting clients.
 

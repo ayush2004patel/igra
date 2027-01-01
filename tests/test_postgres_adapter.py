@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import subprocess
-import time
 
 import pytest
 
@@ -20,9 +19,7 @@ from igra.adapter.postgres import (
     get_server_version,
     get_table_row_counts,
     list_user_tables,
-    rename_database,
     restore_database,
-    terminate_connections,
 )
 from igra.config import DatabaseConfig
 
@@ -80,7 +77,6 @@ def test_dump_database_success(test_db_config, test_db_password, tmp_path):
 
 
 def test_dump_database_is_valid_custom_format(test_db_config, test_db_password, tmp_path):
-    import subprocess
 
     output_path = tmp_path / "dump.pgcustom"
     dump_database(test_db_config, test_db_password, output_path)
@@ -200,118 +196,3 @@ def test_database_exists_true_for_real_db(test_db_config, test_db_password):
 
 def test_database_exists_false_for_missing_db(test_db_config, test_db_password):
     assert database_exists(test_db_config, test_db_password, "nonexistent_xyz") is False
-
-
-def test_terminate_connections_returns_zero_when_none_active(
-    test_db_config, test_db_password
-):
-    scratch_name = "igra_test_terminate_idle_xyz"
-    create_database(test_db_config, test_db_password, scratch_name)
-    try:
-        count = terminate_connections(test_db_config, test_db_password, scratch_name)
-        assert count == 0
-    finally:
-        drop_database(test_db_config, test_db_password, scratch_name)
-
-
-def test_terminate_connections_kills_active_session(test_db_config, test_db_password):
-    scratch_name = "igra_test_terminate_active_xyz"
-    create_database(test_db_config, test_db_password, scratch_name)
-    try:
-        proc = subprocess.Popen(
-            [
-                "psql", "-h", test_db_config.host, "-p", str(test_db_config.port),
-                "-U", test_db_config.user,
-                "-d", scratch_name, "-c", "SELECT pg_sleep(30);",
-            ],
-            env={"PGPASSWORD": test_db_password},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        time.sleep(1)
-
-        count = terminate_connections(test_db_config, test_db_password, scratch_name)
-        assert count == 1
-
-        proc.wait(timeout=5)
-    finally:
-        drop_database(test_db_config, test_db_password, scratch_name)
-
-
-def test_rename_database_success(test_db_config, test_db_password):
-    original_name = "igra_test_rename_src_xyz"
-    renamed_name = "igra_test_rename_dst_xyz"
-    create_database(test_db_config, test_db_password, original_name)
-    try:
-        rename_database(test_db_config, test_db_password, original_name, renamed_name)
-        assert database_exists(test_db_config, test_db_password, renamed_name) is True
-        assert database_exists(test_db_config, test_db_password, original_name) is False
-    finally:
-        drop_database(test_db_config, test_db_password, renamed_name)
-
-
-def test_rename_database_fails_with_active_connection(test_db_config, test_db_password):
-    import uuid
-    db_name = f"igra_test_rename_blocked_{uuid.uuid4().hex[:8]}"
-    create_database(test_db_config, test_db_password, db_name)
-    proc = None
-    try:
-        proc = subprocess.Popen(
-            [
-                "psql", "-h", test_db_config.host, "-p", str(test_db_config.port),
-                "-U", test_db_config.user,
-                "-d", db_name, "-c", "SELECT pg_sleep(30);",
-            ],
-            env={"PGPASSWORD": test_db_password},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        time.sleep(1)
-
-        with pytest.raises(RestoreError):
-            rename_database(test_db_config, test_db_password, db_name, "irrelevant_xyz")
-    finally:
-        # Best-effort cleanup only - a cleanup failure here must never
-        # mask the test's actual assertion result above.
-        try:
-            terminate_connections(test_db_config, test_db_password, db_name)
-        except RestoreError:
-            pass
-        if proc:
-            proc.terminate()
-            proc.wait(timeout=5)
-        try:
-            drop_database(test_db_config, test_db_password, db_name)
-        except RestoreError:
-            pass
-
-
-def test_terminate_then_rename_succeeds(test_db_config, test_db_password):
-    db_name = "igra_test_terminate_rename_xyz"
-    create_database(test_db_config, test_db_password, db_name)
-    proc = None
-    try:
-        proc = subprocess.Popen(
-            [
-                "psql", "-h", test_db_config.host, "-p", str(test_db_config.port),
-                "-U", test_db_config.user,
-                "-d", db_name, "-c", "SELECT pg_sleep(30);",
-            ],
-            env={"PGPASSWORD": test_db_password},
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        time.sleep(1)
-
-        terminate_connections(test_db_config, test_db_password, db_name)
-        rename_database(test_db_config, test_db_password, db_name, "igra_test_terminate_rename_done_xyz")
-
-        assert database_exists(
-            test_db_config, test_db_password, "igra_test_terminate_rename_done_xyz"
-        ) is True
-        proc.wait(timeout=5)
-    finally:
-        drop_database(test_db_config, test_db_password, db_name)
-        drop_database(
-            test_db_config, test_db_password, "igra_test_terminate_rename_done_xyz"
-        )

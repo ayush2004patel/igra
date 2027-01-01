@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import os
 import subprocess
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 from igra.config import DatabaseConfig
 from igra.files import open_binary
@@ -38,6 +42,19 @@ _LOCK_SESSION_SETTINGS = {
     "tcp_user_timeout": "60000",
 }
 
+# The client side of the same rule: IGRA stops waiting for a lost server.
+_CONNECTION_SETTINGS = {
+    "keepalives_idle": 30,
+    "keepalives_interval": 10,
+    "keepalives_count": 3,
+    "tcp_user_timeout": 60000,
+}
+
+# How long to look for the outcome of a swap whose commit was not confirmed.
+_COMMIT_CHECK_SECONDS = 30.0
+
+MAINTENANCE_DBNAME = "postgres"
+
 
 class ConnectionError_(Exception):
     """Raised when IGRA cannot connect to the configured database."""
@@ -54,11 +71,18 @@ class TableRowCount:
     row_count: int
 
 
-def _connection_string(config: DatabaseConfig, password: str) -> str:
-    return (
-        f"host={config.host} port={config.port} "
-        f"dbname={config.dbname} user={config.user} password={password}"
-    )
+def _maintenance(config: DatabaseConfig) -> DatabaseConfig:
+    """The same server, through a database that is neither target nor scratch."""
+    return config.model_copy(update={"dbname": MAINTENANCE_DBNAME})
+
+
+def _client_target(config: DatabaseConfig, dbname: str) -> str:
+    """Connection string for pg_dump and pg_restore, without the password.
+
+    A bare database name would be misread if it contains '=' or starts
+    with '-', so it is always passed as a quoted parameter.
+    """
+    return make_conninfo(host=config.host, port=config.port, user=config.user, dbname=dbname)
 
 
 @contextmanager
@@ -68,10 +92,16 @@ def connect(config: DatabaseConfig, password: str) -> Iterator[psycopg.Connectio
     Raises ConnectionError_ with a clear message on failure - never lets
     a raw psycopg exception leak past this boundary.
     """
-    conn_str = _connection_string(config, password)
     try:
-        conn = psycopg.connect(conn_str)
-    except psycopg.OperationalError as exc:
+        conn = psycopg.connect(
+            host=config.host,
+            port=config.port,
+            dbname=config.dbname,
+            user=config.user,
+            password=password,
+            **_CONNECTION_SETTINGS,
+        )
+    except psycopg.Error as exc:
         raise ConnectionError_(
             f"Could not connect to PostgreSQL at {config.host}:{config.port}/"
             f"{config.dbname} as user '{config.user}': {exc}"
@@ -107,6 +137,57 @@ class DatabaseLock:
             raise LockError(f"The lock on the database was lost: {exc}") from exc
         if row is None or row[0] == 0:
             raise LockError("The lock on the database was lost.")
+
+    def hand_over(self, rename_pid: int, rename_ended: Callable[[], bool]) -> None:
+        """Pass protection of the target to the session that is renaming it.
+
+        Per ARCHITECTURE.md section 10.1. That session's rename first takes
+        PostgreSQL's own lock on the database, which keeps new sessions out,
+        and then waits for the existing ones to end. This session ends all
+        the others and confirms its lock once it is the only one left. Only
+        then does it close, which is what lets the rename proceed.
+        """
+        while not self._is_locked_by(rename_pid):
+            if rename_ended():
+                raise LockError("The target database could not be locked for the swap.")
+            time.sleep(0.01)
+        self.require_held()
+        while self._terminate_other_sessions():
+            if rename_ended():
+                raise LockError("Other sessions did not leave the target database.")
+            time.sleep(0.02)
+        self.require_held()
+        self._conn.close()
+
+    def _is_locked_by(self, pid: int) -> bool:
+        rows = self._query(
+            "SELECT 1 FROM pg_locks WHERE locktype = 'object' AND granted "
+            "AND classid = 'pg_database'::regclass AND mode = 'AccessExclusiveLock' "
+            "AND objid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+            "AND pid = %s",
+            (pid,),
+        )
+        return bool(rows)
+
+    def _terminate_other_sessions(self) -> bool:
+        """Ask every other session on this database to end; whether any was left.
+
+        Autovacuum has no user and cannot be terminated by ordinary roles;
+        the waiting rename cancels it by itself.
+        """
+        rows = self._query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+            "WHERE datid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+            "AND pid <> pg_backend_pid() AND usesysid IS NOT NULL",
+        )
+        return bool(rows)
+
+    def _query(self, query: str, params: tuple[object, ...] = ()) -> list[tuple]:
+        try:
+            with self._conn.transaction():
+                return self._conn.execute(query, params).fetchall()
+        except psycopg.OperationalError as exc:
+            raise LockError(f"The lock on the database was lost: {exc}") from exc
 
 
 @contextmanager
@@ -185,12 +266,8 @@ def get_table_row_counts(conn: psycopg.Connection) -> list[TableRowCount]:
     tables = list_user_tables(conn)
     with conn.cursor() as cur:
         for schema_name, table_name in tables:
-            # Identifiers cannot be parameterized; validated via
-            # information_schema lookup above, so this is safe from
-            # injection - these are real catalog-sourced names, not
-            # user-supplied strings.
             cur.execute(
-                f'SELECT COUNT(*) FROM "{schema_name}"."{table_name}";'
+                sql.SQL("SELECT COUNT(*) FROM {}").format(sql.Identifier(schema_name, table_name))
             )
             row = cur.fetchone()
             count = row[0] if row else 0
@@ -237,10 +314,7 @@ def dump_database(
     cmd = [
         "pg_dump",
         "-Fc",
-        "-h", config.host,
-        "-p", str(config.port),
-        "-U", config.user,
-        config.dbname,
+        "-d", _client_target(config, config.dbname),
     ]
 
     try:
@@ -270,7 +344,11 @@ def dump_database(
 
 
 class RestoreError(Exception):
-    """Raised when pg_restore fails or the scratch database cannot be created."""
+    """Raised when a restore step fails. The target database is unchanged."""
+
+
+class SwapUnknownError(Exception):
+    """The swap's commit was not confirmed and its outcome could not be verified."""
 
 
 def create_database(
@@ -283,17 +361,11 @@ def create_database(
     database to issue CREATE DATABASE, since you cannot create a database
     while connected to it.
     """
-    admin_config = DatabaseConfig(
-        host=config.host, port=config.port, dbname="postgres", user=config.user
-    )
     try:
-        with connect(admin_config, password) as conn:
+        with connect(_maintenance(config), password) as conn:
             conn.autocommit = True
             with conn.cursor() as cur:
-                # Database names cannot be parameterized in DDL; new_dbname
-                # is generated internally by IGRA (uuid-based), never
-                # user-supplied directly, so this is safe.
-                cur.execute(f'CREATE DATABASE "{new_dbname}";')
+                cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(new_dbname)))
     except ConnectionError_ as exc:
         raise RestoreError(f"Could not create scratch database: {exc}") from exc
     except psycopg.Error as exc:
@@ -308,22 +380,23 @@ def drop_database(
     Used both to clean up a scratch database after a failed restore, and
     potentially for other cleanup paths.
     """
-    admin_config = DatabaseConfig(
-        host=config.host, port=config.port, dbname="postgres", user=config.user
-    )
     try:
-        with connect(admin_config, password) as conn:
+        with connect(_maintenance(config), password) as conn:
             conn.autocommit = True
             with conn.cursor() as cur:
+                cur.execute("SET lock_timeout = '10s'")
                 cur.execute(
                     """
                     SELECT pg_terminate_backend(pid)
                     FROM pg_stat_activity
-                    WHERE datname = %s AND pid <> pg_backend_pid();
+                    WHERE datname = %s AND pid <> pg_backend_pid()
+                      AND usesysid IS NOT NULL;
                     """,
                     (target_dbname,),
                 )
-                cur.execute(f'DROP DATABASE IF EXISTS "{target_dbname}";')
+                cur.execute(
+                    sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(target_dbname))
+                )
     except ConnectionError_ as exc:
         raise RestoreError(f"Could not drop database '{target_dbname}': {exc}") from exc
     except psycopg.Error as exc:
@@ -347,10 +420,7 @@ def restore_database(
 
     cmd = [
         "pg_restore",
-        "-h", config.host,
-        "-p", str(config.port),
-        "-U", config.user,
-        "-d", target_dbname,
+        "-d", _client_target(config, target_dbname),
     ]
 
     try:
@@ -374,73 +444,101 @@ def restore_database(
         )
 
 
-def terminate_connections(
-    config: DatabaseConfig, password: str, target_dbname: str
-) -> int:
-    """Terminate all active connections to target_dbname.
-
-    Required before a rename-based replacement, per the Week 2 spike:
-    ALTER DATABASE ... RENAME fails if any session is connected to the
-    database being renamed. Returns the number of connections terminated.
-    """
-    admin_config = DatabaseConfig(
-        host=config.host, port=config.port, dbname="postgres", user=config.user
-    )
-    try:
-        with connect(admin_config, password) as conn:
-            conn.autocommit = True
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT pg_terminate_backend(pid)
-                    FROM pg_stat_activity
-                    WHERE datname = %s AND pid <> pg_backend_pid();
-                    """,
-                    (target_dbname,),
-                )
-                terminated = cur.fetchall()
-                return len(terminated)
-    except ConnectionError_ as exc:
-        raise RestoreError(
-            f"Could not terminate connections to '{target_dbname}': {exc}"
-        ) from exc
-    except psycopg.Error as exc:
-        raise RestoreError(
-            f"Could not terminate connections to '{target_dbname}': {exc}"
-        ) from exc
-
-
-def rename_database(
-    config: DatabaseConfig, password: str, old_name: str, new_name: str
+def swap_databases(
+    config: DatabaseConfig,
+    password: str,
+    scratch_dbname: str,
+    previous_dbname: str,
+    lock: DatabaseLock,
 ) -> None:
-    """Rename a database. Fails if old_name has active connections -
-    call terminate_connections() first (per the Week 2 spike findings).
+    """Give the target's name to the scratch database, in one transaction.
+
+    The original database is kept as previous_dbname. Per ARCHITECTURE.md
+    section 10.1: on return, the swap is committed. Any exception other than
+    SwapUnknownError means that the target is unchanged.
     """
-    admin_config = DatabaseConfig(
-        host=config.host, port=config.port, dbname="postgres", user=config.user
-    )
+    target = config.dbname
+    commit_sent = False
+    xid = target_oid = scratch_oid = 0
     try:
-        with connect(admin_config, password) as conn:
-            conn.autocommit = True
-            with conn.cursor() as cur:
-                cur.execute(
-                    f'ALTER DATABASE "{old_name}" RENAME TO "{new_name}";'
-                )
-    except ConnectionError_ as exc:
-        raise RestoreError(
-            f"Could not rename database '{old_name}' to '{new_name}': {exc}"
-        ) from exc
-    except psycopg.Error as exc:
-        raise RestoreError(
-            f"Could not rename database '{old_name}' to '{new_name}': {exc}"
-        ) from exc
+        with connect(_maintenance(config), password) as conn:
+            conn.execute("SET LOCAL lock_timeout = '10s'")
+            row = conn.execute(
+                "SELECT txid_current(), (SELECT oid FROM pg_database WHERE datname = %s), "
+                "(SELECT oid FROM pg_database WHERE datname = %s)",
+                (target, scratch_dbname),
+            ).fetchone()
+            assert row is not None
+            xid, target_oid, scratch_oid = row
+            # This waits until no session is left in the target, including
+            # the one holding the lock. PostgreSQL gives up after 5 seconds.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                rename = pool.submit(conn.execute, _rename(target, previous_dbname))
+                try:
+                    lock.hand_over(conn.info.backend_pid, rename.done)
+                except LockError:
+                    if rename.done():
+                        rename.result()  # its own error explains more
+                    conn.cancel()
+                    raise
+                except BaseException:
+                    conn.cancel()
+                    raise
+                rename.result()
+            conn.execute(_rename(scratch_dbname, target))
+            commit_sent = True
+            conn.commit()
+    except BaseException as exc:
+        if commit_sent and _swap_was_committed(config, password, xid, target_oid, scratch_oid):
+            return
+        if isinstance(exc, psycopg.Error):
+            raise RestoreError(f"Could not replace database '{target}': {exc}") from exc
+        raise
+
+
+def _rename(old_name: str, new_name: str) -> sql.Composed:
+    return sql.SQL("ALTER DATABASE {} RENAME TO {}").format(
+        sql.Identifier(old_name), sql.Identifier(new_name)
+    )
+
+
+def _swap_was_committed(
+    config: DatabaseConfig, password: str, xid: int, target_oid: int, scratch_oid: int
+) -> bool:
+    """Find out what happened to a commit that was sent but not confirmed.
+
+    Per ARCHITECTURE.md section 11.1. Raises SwapUnknownError if the server
+    cannot be asked in time or its answers do not agree.
+    """
+    deadline = time.monotonic() + _COMMIT_CHECK_SECONDS
+    reason = "the swap is still in progress"
+    try:
+        while time.monotonic() < deadline:
+            try:
+                with connect(_maintenance(config), password) as conn:
+                    conn.autocommit = True  # the second query must see the latest state
+                    status = conn.execute("SELECT txid_status(%s)", (xid,)).fetchone()
+                    owner = conn.execute(
+                        "SELECT oid FROM pg_database WHERE datname = %s", (config.dbname,)
+                    ).fetchone()
+            except (ConnectionError_, psycopg.Error) as exc:
+                reason = str(exc)
+            else:
+                if status == ("committed",) and owner == (scratch_oid,):
+                    return True
+                if status == ("aborted",) and owner == (target_oid,):
+                    return False
+                if status != ("in progress",):
+                    raise SwapUnknownError("the server's answers do not agree")
+                reason = "the swap is still in progress"
+            time.sleep(0.2)
+    except KeyboardInterrupt as exc:
+        raise SwapUnknownError("the check was interrupted") from exc
+    raise SwapUnknownError(reason)
 
 
 def database_exists(config: DatabaseConfig, password: str, dbname: str) -> bool:
     """Check whether a database with the given name exists on the server."""
-    admin_config = DatabaseConfig(
-        host=config.host, port=config.port, dbname="postgres", user=config.user
-    )
-    with connect(admin_config, password) as conn, conn.cursor() as cur:
+    with connect(_maintenance(config), password) as conn, conn.cursor() as cur:
         cur.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (dbname,))
         return cur.fetchone() is not None

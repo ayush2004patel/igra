@@ -66,12 +66,9 @@ def projects(igra_project, tmp_path_factory, monkeypatch, test_db_config, test_d
         monkeypatch.chdir(project)
         for name in ("base", "other"):
             assert runner.invoke(app, ["snapshot", "create", name]).exit_code == 0
-    # Two restores within one second would otherwise collide on this name (ticket 2.6).
-    names = iter(f"igra_dev_test_prev_{n}" for n in range(100))
-    monkeypatch.setattr(igra.restore, "_prev_db_name", lambda dbname: next(names))
     yield igra_project, second
     with connect(test_db_config, test_db_password) as conn:
-        rows = conn.execute("SELECT datname FROM pg_database WHERE datname ~ '_prev_[0-9]+$'")
+        rows = conn.execute("SELECT datname FROM pg_database WHERE datname ~ '_prev_'")
         previous = [row[0] for row in rows]
     for dbname in previous:
         drop_database(test_db_config, test_db_password, dbname)

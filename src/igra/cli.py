@@ -39,7 +39,12 @@ from igra.diff import (
 from igra.files import UnsafePathError
 from igra.locks import LockError, project_lock
 from igra.metadata import SnapshotMetadata, load_metadata
-from igra.restore import restore_snapshot
+from igra.restore import (
+    FAILURE_STAGE_CHECKSUM,
+    TARGET_STATE_UNKNOWN,
+    RestoreInterrupted,
+    restore_snapshot,
+)
 from igra.storage import (
     DUMP_FILE_NAME,
     METADATA_FILE_NAME,
@@ -262,6 +267,14 @@ def snapshot_restore(
     except (SnapshotNotFoundError, ConnectionError_) as exc:
         typer.secho(str(exc), fg=typer.colors.RED)
         raise typer.Exit(code=3) from exc
+    except RestoreInterrupted as exc:
+        typer.secho(
+            f"Restore interrupted. Database '{config.database.dbname}' was not changed.",
+            fg=typer.colors.RED,
+        )
+        for warning in exc.warnings:
+            typer.secho(f"Warning: {warning}", fg=typer.colors.YELLOW)
+        raise typer.Exit(code=130) from exc
 
     def _mark(value: bool) -> str:
         return "[green]yes[/green]" if value else "[red]no[/red]"
@@ -276,14 +289,25 @@ def snapshot_restore(
     table.add_row("Target database state", result.target_database_state)
     console.print(table)
 
+    for warning in result.warnings:
+        typer.secho(f"Warning: {warning}", fg=typer.colors.YELLOW)
+
     if result.replacement_completed:
         console.print(f"[green]Snapshot '{escape(name)}' restored successfully.[/green]")
+        quoted = (result.previous_database or "").replace('"', '""')
+        typer.echo(
+            f"The previous database was kept as '{result.previous_database}'.\n"
+            f'When you no longer need it, remove it with: DROP DATABASE "{quoted}";'
+        )
         raise typer.Exit(code=0)
 
     console.print(
         f"[red]Restore did not complete. Failed at stage: {result.failure_stage}[/red]"
     )
-    raise typer.Exit(code=1)
+    typer.secho(result.failure_reason or "", fg=typer.colors.RED)
+    if result.target_database_state == TARGET_STATE_UNKNOWN:
+        raise typer.Exit(code=5)
+    raise typer.Exit(code=4 if result.failure_stage == FAILURE_STAGE_CHECKSUM else 1)
     
 @snapshot_app.command("list")
 @_report_refusals

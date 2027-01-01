@@ -169,8 +169,10 @@ The lock session asks the server to give up on a lost connection after about 60 
 | Limitation | Effect |
 |---|---|
 | The server's platform or version lacks one of these settings (`tcp_user_timeout` needs PostgreSQL 12 and a platform such as Linux) | The server's own defaults apply, and release can take from minutes to hours |
-| The settings apply to the server side only | IGRA itself may take longer to notice the lost connection. It then fails at its next ownership check |
+| IGRA's own side uses the same limits, where the client platform supports them | Elsewhere IGRA may take longer to notice the lost connection. It then fails at its next ownership check |
 | Unix socket connections | The settings do not apply and are not needed |
+
+An operation that connects at the moment of a swap waits for it, and can then fail with exit `3` and PostgreSQL's message that the database was "just dropped or renamed". Nothing has changed, and running it again works.
 
 **Unsupported environments**
 
@@ -330,8 +332,8 @@ pg_restore -l (table of contents)     pg_restore -l (table of contents)
 ### 10.1 Replacement mechanism
 
 ```
-Connection A                              Connection B
-────────────                              ────────────
+Connection A (to another database)        Connection B (holds IGRA's database lock)
+──────────────────────────────────        ─────────────────────────────────────────
 BEGIN
 ALTER DATABASE target RENAME TO previous  wait until A holds PostgreSQL's lock
   (takes PostgreSQL's lock on the         confirm IGRA's database lock  (1)
@@ -359,7 +361,7 @@ One confirmation would not be enough: it says nothing about the time after it. C
 | Connections are not disabled with `ALLOW_CONNECTIONS false` | That must be committed separately, so a crash could leave the target unreachable |
 | The wait is limited | A session IGRA may not terminate, such as a superuser's, makes the restore fail with the target untouched |
 
-Prototyped on PostgreSQL 14 with reconnecting clients and competing captures and restores: no conflict in 376 swaps, each taking at most 0.14 s. Releasing the lock before the rename caused 289 conflicts in 110 swaps. Confirmation (2) was added after the prototype and is verified in ticket 1.2.
+Prototyped on PostgreSQL 14 with reconnecting clients and competing captures and restores: no conflict in 376 swaps, each taking at most 0.14 s. Releasing the lock before the rename caused 289 conflicts in 110 swaps. The implementation is tested with both confirmations failing in turn, and with reconnecting clients and captures competing with repeated restores.
 
 The previous database is kept as `<target>_prev_<timestamp>_<suffix>`, with the target part shortened so the whole name fits PostgreSQL's 63-byte limit. IGRA reports the name and how to remove it, and never deletes it automatically.
 

@@ -1,41 +1,44 @@
 """Snapshot restore: orchestrates the staged, validated restore workflow.
 
 Per ARCHITECTURE.md sections 10-11: this is explicitly NOT atomic.
-Every stage is checked before proceeding; on failure at any stage
-before replacement, the target database is left untouched.
+Every stage is checked before proceeding; on any failure before the
+final swap is committed, the target database is left untouched.
 
-Sequence (per the Week 2 spike, ARCHITECTURE.md section 10):
+Sequence (ARCHITECTURE.md section 10):
     1. Verify checksum of dump.pgcustom
     2. Create a scratch database
     3. pg_restore into the scratch database
     4. Validate the scratch database against snapshot metadata
-    5. On failure at any of the above: drop scratch DB, target untouched
-    6. On success: terminate connections to target, rename target to a
-       timestamped previous-name, rename scratch to target's name
+    5. Verify the checksum again, in case the dump was edited meanwhile
+    6. In one transaction, rename the target to a previous-name and the
+       scratch database to the target's name
+    On failure or Ctrl-C at any of the above: drop scratch DB
 """
 
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+
+import psycopg
 
 from igra.adapter.postgres import (
     ConnectionError_,
     DatabaseLock,
     RestoreError,
+    SwapUnknownError,
     connect,
     create_database,
     database_lock,
     drop_database,
-    rename_database,
     restore_database,
-    terminate_connections,
+    swap_databases,
 )
 from igra.config import DatabaseConfig
 from igra.integrity import IntegrityError, load_integrity_record, verify_checksum
 from igra.locks import LockError, project_lock
-from igra.metadata import SnapshotMetadata, load_metadata
+from igra.metadata import load_metadata
 from igra.storage import (
     CHECKSUM_FILE_NAME,
     DUMP_FILE_NAME,
@@ -52,6 +55,9 @@ FAILURE_STAGE_REPLACEMENT = "replacement"
 
 TARGET_STATE_UNTOUCHED = "untouched"
 TARGET_STATE_REPLACED = "replaced"
+TARGET_STATE_UNKNOWN = "unknown"
+
+_MAX_IDENTIFIER_BYTES = 63
 
 
 @dataclass
@@ -59,21 +65,35 @@ class RestoreResult:
     """Per DATA-MODEL.md section 8."""
 
     snapshot_name: str
-    checksum_verified: bool
-    scratch_restore_succeeded: bool
-    validation_passed: bool
-    replacement_completed: bool
-    failure_stage: str | None
-    target_database_state: str
+    checksum_verified: bool = False
+    scratch_restore_succeeded: bool = False
+    validation_passed: bool = False
+    replacement_completed: bool = False
+    failure_stage: str | None = None
+    failure_reason: str | None = None
+    previous_database: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    target_database_state: str = TARGET_STATE_UNTOUCHED
 
 
-def _scratch_db_name(snapshot_name: str) -> str:
+class RestoreInterrupted(KeyboardInterrupt):
+    """Ctrl-C before the swap was committed. The target is unchanged."""
+
+    def __init__(self, warnings: list[str]) -> None:
+        super().__init__()
+        self.warnings = warnings
+
+
+def _scratch_db_name() -> str:
     return f"igra_scratch_{uuid.uuid4().hex[:12]}"
 
 
 def _prev_db_name(target_dbname: str) -> str:
+    """A unique name that says what it is a copy of and fits PostgreSQL's limit."""
     timestamp = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
-    return f"{target_dbname}_prev_{timestamp}"
+    suffix = f"_prev_{timestamp}_{uuid.uuid4().hex[:6]}"
+    kept = target_dbname.encode()[: _MAX_IDENTIFIER_BYTES - len(suffix)]
+    return kept.decode(errors="ignore") + suffix
 
 
 def restore_snapshot(
@@ -87,6 +107,7 @@ def restore_snapshot(
 
     Raises ConnectionError_ if the target cannot be reached, and LockError
     if a conflicting operation is running. Nothing has changed then.
+    Raises RestoreInterrupted on Ctrl-C before the swap was committed.
     """
     # Each file is opened once and used through the whole restore, so the
     # bytes given to pg_restore are the bytes whose checksum was verified.
@@ -106,140 +127,92 @@ def _restore_opened_snapshot(
     password: str,
     lock: DatabaseLock,
 ) -> RestoreResult:
-    # --- Stage 1: checksum verification ---
+    result = RestoreResult(snapshot_name=name, failure_stage=FAILURE_STAGE_CHECKSUM)
+    scratch_name = _scratch_db_name()
+    previous_name = _prev_db_name(config.dbname)
+    scratch_may_exist = False
     try:
+        # --- Stage 1: checksum verification ---
         dump_file = snapshot.open(DUMP_FILE_NAME)
         record = load_integrity_record(snapshot.open(CHECKSUM_FILE_NAME))
-        checksum_ok = verify_checksum(dump_file, record)
-    except (IntegrityError, OSError):
-        return RestoreResult(
-            snapshot_name=name,
-            checksum_verified=False,
-            scratch_restore_succeeded=False,
-            validation_passed=False,
-            replacement_completed=False,
-            failure_stage=FAILURE_STAGE_CHECKSUM,
-            target_database_state=TARGET_STATE_UNTOUCHED,
-        )
+        if not verify_checksum(dump_file, record):
+            raise IntegrityError("The dump does not match its checksum.")
+        metadata = load_metadata(snapshot.open(METADATA_FILE_NAME))
+        result.checksum_verified = True
 
-    if not checksum_ok:
-        return RestoreResult(
-            snapshot_name=name,
-            checksum_verified=False,
-            scratch_restore_succeeded=False,
-            validation_passed=False,
-            replacement_completed=False,
-            failure_stage=FAILURE_STAGE_CHECKSUM,
-            target_database_state=TARGET_STATE_UNTOUCHED,
-        )
-
-    metadata: SnapshotMetadata = load_metadata(snapshot.open(METADATA_FILE_NAME))
-    scratch_name = _scratch_db_name(name)
-
-    # --- Stage 2 + 3: create scratch DB, pg_restore into it ---
-    try:
+        # --- Stage 2 + 3: create scratch DB, pg_restore into it ---
+        result.failure_stage = FAILURE_STAGE_SCRATCH_RESTORE
+        scratch_may_exist = True
         create_database(config, password, scratch_name)
         restore_database(config, password, scratch_name, dump_file)
-    except (RestoreError, ConnectionError_):
-        _safe_drop(config, password, scratch_name)
-        return RestoreResult(
-            snapshot_name=name,
-            checksum_verified=True,
-            scratch_restore_succeeded=False,
-            validation_passed=False,
-            replacement_completed=False,
-            failure_stage=FAILURE_STAGE_SCRATCH_RESTORE,
-            target_database_state=TARGET_STATE_UNTOUCHED,
-        )
+        result.scratch_restore_succeeded = True
 
-    # --- Stage 4: validation ---
-    scratch_config = DatabaseConfig(
-        host=config.host, port=config.port, dbname=scratch_name, user=config.user
-    )
-    try:
+        # --- Stage 4: validation ---
+        result.failure_stage = FAILURE_STAGE_VALIDATION
+        scratch_config = config.model_copy(update={"dbname": scratch_name})
         with connect(scratch_config, password) as conn:
             validation = validate_restored_database(conn, metadata)
-    except ConnectionError_:
-        _safe_drop(config, password, scratch_name)
-        return RestoreResult(
-            snapshot_name=name,
-            checksum_verified=True,
-            scratch_restore_succeeded=True,
-            validation_passed=False,
-            replacement_completed=False,
-            failure_stage=FAILURE_STAGE_VALIDATION,
-            target_database_state=TARGET_STATE_UNTOUCHED,
-        )
+        if not validation.passed:
+            raise RestoreError(validation.summary())
+        result.validation_passed = True
 
-    if not validation.passed:
-        _safe_drop(config, password, scratch_name)
-        return RestoreResult(
-            snapshot_name=name,
-            checksum_verified=True,
-            scratch_restore_succeeded=True,
-            validation_passed=False,
-            replacement_completed=False,
-            failure_stage=FAILURE_STAGE_VALIDATION,
-            target_database_state=TARGET_STATE_UNTOUCHED,
-        )
+        # The open dump can still be edited in place, so what pg_restore
+        # read is only known to be right if it is right afterwards too.
+        if not verify_checksum(dump_file, record):
+            result.failure_stage = FAILURE_STAGE_CHECKSUM
+            result.checksum_verified = False
+            raise IntegrityError("The dump changed while it was being restored.")
 
-    # The scratch restore can take long enough for the lock to be lost, and
-    # another operation to start, without this process noticing.
-    try:
+        # --- Stage 5: protected replacement ---
+        # Checked before the swap so that a lost lock never disturbs the
+        # target's sessions. The swap confirms it again, twice.
+        result.failure_stage = FAILURE_STAGE_REPLACEMENT
         lock.require_held()
-    except LockError:
-        _safe_drop(config, password, scratch_name)
-        return RestoreResult(
-            snapshot_name=name,
-            checksum_verified=True,
-            scratch_restore_succeeded=True,
-            validation_passed=True,
-            replacement_completed=False,
-            failure_stage=FAILURE_STAGE_REPLACEMENT,
-            target_database_state=TARGET_STATE_UNTOUCHED,
+        swap_databases(config, password, scratch_name, previous_name, lock)
+
+    except SwapUnknownError as exc:
+        # The scratch database may be the target now, so it is not dropped.
+        result.target_database_state = TARGET_STATE_UNKNOWN
+        result.failure_reason = (
+            f"The connection was lost during the swap and the outcome could not be "
+            f"verified: {exc}\nNothing was deleted. List the server's databases to check:\n"
+            f"  '{previous_name}' exists: the restore took effect, and this is the "
+            f"previous database.\n"
+            f"  '{scratch_name}' exists: '{config.dbname}' was not changed, and this "
+            f"is a leftover copy."
         )
+        return result
+    except KeyboardInterrupt as exc:
+        if scratch_may_exist:
+            _drop_scratch(config, password, scratch_name, result.warnings)
+        raise RestoreInterrupted(result.warnings) from exc
+    except (
+        RestoreError,
+        ConnectionError_,
+        IntegrityError,
+        LockError,
+        psycopg.Error,
+        OSError,
+        ValueError,  # unreadable metadata
+    ) as exc:
+        if scratch_may_exist:
+            _drop_scratch(config, password, scratch_name, result.warnings)
+        result.failure_reason = str(exc).strip()
+        return result
 
-    # --- Stage 5: protected replacement ---
-    # Terminating the target's sessions also ends the session holding the
-    # database lock. Until ticket 1.2 hands protection over to PostgreSQL's
-    # own lock, the two renames below are not protected by it. The two
-    # tickets must be released together.
-    prev_name = _prev_db_name(config.dbname)
-    try:
-        terminate_connections(config, password, config.dbname)
-        rename_database(config, password, config.dbname, prev_name)
-        rename_database(config, password, scratch_name, config.dbname)
-    except (RestoreError, ConnectionError_):
-        # Per ARCHITECTURE.md section 13: this is a known risk area.
-        # Target-database state in this exact failure window is not
-        # yet guaranteed - reported honestly, not glossed over.
-        return RestoreResult(
-            snapshot_name=name,
-            checksum_verified=True,
-            scratch_restore_succeeded=True,
-            validation_passed=True,
-            replacement_completed=False,
-            failure_stage=FAILURE_STAGE_REPLACEMENT,
-            target_database_state="unknown",
-        )
+    result.failure_stage = None
+    result.replacement_completed = True
+    result.target_database_state = TARGET_STATE_REPLACED
+    result.previous_database = previous_name
+    return result
 
-    return RestoreResult(
-        snapshot_name=name,
-        checksum_verified=True,
-        scratch_restore_succeeded=True,
-        validation_passed=True,
-        replacement_completed=True,
-        failure_stage=None,
-        target_database_state=TARGET_STATE_REPLACED,
-    )
 
-def _safe_drop(config: DatabaseConfig, password: str, dbname: str) -> None:
-    """Best-effort scratch DB cleanup - never lets a cleanup failure mask
-    the original error that triggered it."""
+def _drop_scratch(
+    config: DatabaseConfig, password: str, dbname: str, warnings: list[str]
+) -> None:
+    """Drop the scratch database, or name it in a warning. Never raises, so
+    it cannot hide the failure that made the cleanup necessary."""
     try:
         drop_database(config, password, dbname)
-    except RestoreError:
-        # Intentionally swallowed: this is best-effort cleanup after a
-        # restore has already failed. Raising here would mask the real
-        # failure that triggered this cleanup in the first place.
-        pass
+    except RestoreError as exc:
+        warnings.append(f"The temporary database '{dbname}' could not be removed: {exc}")
