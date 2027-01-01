@@ -196,3 +196,40 @@ def test_database_exists_true_for_real_db(test_db_config, test_db_password):
 
 def test_database_exists_false_for_missing_db(test_db_config, test_db_password):
     assert database_exists(test_db_config, test_db_password, "nonexistent_xyz") is False
+
+
+NEWER_CLIENT = """\
+pg_restore: error: could not execute query: ERROR:  unrecognized configuration parameter \
+"transaction_timeout"
+Command was: SET transaction_timeout = 0;
+pg_restore: warning: errors ignored on restore: 1
+"""
+REAL_ERROR = """\
+pg_restore: error: could not execute query: ERROR:  relation "x" does not exist
+Command was: ALTER TABLE x OWNER TO y;
+"""
+
+
+@pytest.mark.parametrize(
+    ("stderr", "accepted"),
+    [
+        (NEWER_CLIENT, True),
+        (REAL_ERROR + NEWER_CLIENT.replace(": 1", ": 2"), False),
+        (NEWER_CLIENT.replace(": 1", ": 2"), False),
+        (REAL_ERROR + "pg_restore: warning: errors ignored on restore: 1", False),
+        ("", False),
+    ],
+)
+def test_only_the_timeout_error_of_newer_clients_is_accepted(
+    test_db_config, test_db_password, tmp_path, monkeypatch, stderr, accepted
+):
+    """pg_restore 17 and later against a server before 17."""
+    dump = tmp_path / "dump"
+    dump.touch()
+    failed = subprocess.CompletedProcess([], 1, "", stderr)
+    monkeypatch.setattr("igra.adapter.postgres.subprocess.run", lambda *a, **k: failed)
+    if accepted:
+        restore_database(test_db_config, test_db_password, "unused", dump)
+    else:
+        with pytest.raises(RestoreError):
+            restore_database(test_db_config, test_db_password, "unused", dump)

@@ -11,6 +11,7 @@ Safety release. Do not use 0.1.0.
 - Reports what happened accurately, even if the connection is lost during the swap.
 - Removes temporary databases after failures and Ctrl-C.
 - Prints the name of the previous database, which is kept.
+- Works with client tools from PostgreSQL 17 or later on older servers.
 
 **Snapshots**
 - Dump and row counts describe the same moment, so writes during `create` no longer make a snapshot unusable.

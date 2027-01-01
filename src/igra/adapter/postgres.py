@@ -502,6 +502,21 @@ def drop_database(
         raise RestoreError(f"Could not drop database '{target_dbname}': {exc}") from exc
 
 
+def _only_timeout_setting_failed(stderr: str) -> bool:
+    """Whether pg_restore's single error was a setting the server lacks.
+
+    pg_restore 17 and later always turns off transaction_timeout, which
+    servers before 17 do not have, and so cannot need turned off.
+    """
+    lines = stderr.strip().splitlines()
+    return (
+        len(lines) == 3
+        and lines[0].endswith('"transaction_timeout"')
+        and lines[1].endswith("SET transaction_timeout = 0;")
+        and lines[2].endswith(": 1")  # errors ignored on restore
+    )
+
+
 def restore_database(
     config: DatabaseConfig,
     password: str,
@@ -537,7 +552,7 @@ def restore_database(
             "pg_restore was not found on PATH. Is PostgreSQL client tools installed?"
         ) from exc
 
-    if result.returncode != 0:
+    if result.returncode != 0 and not _only_timeout_setting_failed(result.stderr):
         raise RestoreError(
             f"pg_restore failed (exit code {result.returncode}): {result.stderr.strip()}"
         )
