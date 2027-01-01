@@ -37,10 +37,8 @@ def test_connect_wrong_password_raises(test_db_config):
         pass
 
 
-def test_connect_wrong_dbname_raises(test_db_password):
-    bad_config = DatabaseConfig(
-        host="localhost", port=5432, dbname="nonexistent_db_xyz", user="igra_dev"
-    )
+def test_connect_wrong_dbname_raises(test_db_config, test_db_password):
+    bad_config = test_db_config.model_copy(update={"dbname": "nonexistent_db_xyz"})
     with pytest.raises(ConnectionError_), connect(bad_config, test_db_password):
         pass
 
@@ -103,12 +101,8 @@ def test_dump_database_wrong_password_raises(test_db_config, tmp_path):
         dump_database(test_db_config, "wrong-password", output_path)
 
 
-def test_dump_database_wrong_dbname_raises(test_db_password, tmp_path):
-    from igra.config import DatabaseConfig
-
-    bad_config = DatabaseConfig(
-        host="localhost", port=5432, dbname="nonexistent_db_xyz", user="igra_dev"
-    )
+def test_dump_database_wrong_dbname_raises(test_db_config, test_db_password, tmp_path):
+    bad_config = test_db_config.model_copy(update={"dbname": "nonexistent_db_xyz"})
     output_path = tmp_path / "dump.pgcustom"
     with pytest.raises(DumpError):
         dump_database(bad_config, test_db_password, output_path)
@@ -226,7 +220,8 @@ def test_terminate_connections_kills_active_session(test_db_config, test_db_pass
     try:
         proc = subprocess.Popen(
             [
-                "psql", "-h", test_db_config.host, "-U", test_db_config.user,
+                "psql", "-h", test_db_config.host, "-p", str(test_db_config.port),
+                "-U", test_db_config.user,
                 "-d", scratch_name, "-c", "SELECT pg_sleep(30);",
             ],
             env={"PGPASSWORD": test_db_password},
@@ -263,7 +258,8 @@ def test_rename_database_fails_with_active_connection(test_db_config, test_db_pa
     try:
         proc = subprocess.Popen(
             [
-                "psql", "-h", test_db_config.host, "-U", test_db_config.user,
+                "psql", "-h", test_db_config.host, "-p", str(test_db_config.port),
+                "-U", test_db_config.user,
                 "-d", db_name, "-c", "SELECT pg_sleep(30);",
             ],
             env={"PGPASSWORD": test_db_password},
@@ -297,7 +293,8 @@ def test_terminate_then_rename_succeeds(test_db_config, test_db_password):
     try:
         proc = subprocess.Popen(
             [
-                "psql", "-h", test_db_config.host, "-U", test_db_config.user,
+                "psql", "-h", test_db_config.host, "-p", str(test_db_config.port),
+                "-U", test_db_config.user,
                 "-d", db_name, "-c", "SELECT pg_sleep(30);",
             ],
             env={"PGPASSWORD": test_db_password},

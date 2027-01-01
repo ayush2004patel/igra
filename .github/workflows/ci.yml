@@ -40,12 +40,19 @@ jobs:
       - name: Install IGRA with dev dependencies
         run: pip install -e ".[dev]"
 
-      - name: Seed test database with sample table
+      # The tests refuse a server without this marker (see tests/pg_server.py).
+      - name: Mark the service container as disposable
         env:
           PGPASSWORD: igra_dev_pass
         run: |
-          psql -h localhost -U igra_dev -d igra_dev_test -c \
-            "CREATE TABLE customers (id SERIAL PRIMARY KEY, name TEXT NOT NULL); INSERT INTO customers (name) VALUES ('Alice'), ('Bob'), ('Carol');"
+          token="$(openssl rand -hex 16)"
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U igra_dev -d postgres -c \
+            "COMMENT ON DATABASE postgres IS 'igra-disposable:${token}'"
+          {
+            echo "IGRA_TEST_PG_HOST=127.0.0.1"
+            echo "IGRA_TEST_PG_PORT=5432"
+            echo "IGRA_TEST_PG_TOKEN=${token}"
+          } >> "$GITHUB_ENV"
 
       - name: Lint with Ruff
         run: ruff check src/ tests/

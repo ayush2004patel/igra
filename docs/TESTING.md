@@ -46,6 +46,9 @@ Safety tests
 | Requirement | Detail |
 |---|---|
 | Database | A disposable, local PostgreSQL instance used only for tests — never a developer's real project database |
+| Default server | The suite starts a private cluster in a temporary directory on a free port, and removes it afterwards |
+| Existing server | Used only when `IGRA_TEST_PG_HOST`, `IGRA_TEST_PG_PORT` and `IGRA_TEST_PG_TOKEN` are all set, the server's `postgres` database carries the comment `igra-disposable:<token>`, and it holds no databases other than `postgres` and `igra_dev_test` |
+| Identity check | Server identity is verified before setup and again before each database test. An unverified server is refused; there is no default host or port |
 | Provisioning | Test-only concern; not a runtime dependency of IGRA itself (per ARCHITECTURE — IGRA has no Docker dependency in its product scope) |
 | Isolation | Each test run uses its own database name/schema to avoid cross-test interference |
 | CI | GitHub Actions with a Postgres service container, per ROADMAP §5 |

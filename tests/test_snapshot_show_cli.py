@@ -9,22 +9,7 @@ from igra.cli import app
 runner = CliRunner()
 
 
-def _init_project(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    runner.invoke(
-        app,
-        [
-            "init",
-            "--host", "localhost",
-            "--port", "5432",
-            "--dbname", "igra_dev_test",
-            "--user", "igra_dev",
-        ],
-    )
-
-
-def test_show_existing_snapshot_displays_metadata(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_show_existing_snapshot_displays_metadata(igra_project, monkeypatch):
     monkeypatch.setenv("IGRA_DB_PASSWORD", "igra_dev_pass")
 
     runner.invoke(app, ["snapshot", "create", "clean-state"])
@@ -37,8 +22,7 @@ def test_show_existing_snapshot_displays_metadata(tmp_path, monkeypatch):
     assert "3" in result.stdout
 
 
-def test_show_does_not_expose_row_level_data(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_show_does_not_expose_row_level_data(igra_project, monkeypatch):
     monkeypatch.setenv("IGRA_DB_PASSWORD", "igra_dev_pass")
 
     runner.invoke(app, ["snapshot", "create", "clean-state"])
@@ -51,8 +35,7 @@ def test_show_does_not_expose_row_level_data(tmp_path, monkeypatch):
     assert "Carol" not in result.stdout
 
 
-def test_show_nonexistent_snapshot_fails(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_show_nonexistent_snapshot_fails(igra_project, monkeypatch):
     monkeypatch.setenv("IGRA_DB_PASSWORD", "igra_dev_pass")
 
     result = runner.invoke(app, ["snapshot", "show", "does-not-exist"])

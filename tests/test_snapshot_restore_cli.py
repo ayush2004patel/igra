@@ -10,20 +10,6 @@ from igra.cli import app
 runner = CliRunner()
 
 
-def _init_project(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    runner.invoke(
-        app,
-        [
-            "init",
-            "--host", "localhost",
-            "--port", "5432",
-            "--dbname", "igra_dev_test",
-            "--user", "igra_dev",
-        ],
-    )
-
-
 def _cleanup_prev_databases(test_db_config, test_db_password):
     with connect(
         test_db_config.__class__(
@@ -43,8 +29,7 @@ def _cleanup_prev_databases(test_db_config, test_db_password):
         drop_database(test_db_config, test_db_password, name)
 
 
-def test_restore_with_yes_flag_succeeds(tmp_path, monkeypatch, test_db_config, test_db_password):
-    _init_project(tmp_path, monkeypatch)
+def test_restore_with_yes_flag_succeeds(igra_project, monkeypatch, test_db_config, test_db_password):
     monkeypatch.setenv("IGRA_DB_PASSWORD", test_db_password)
 
     runner.invoke(app, ["snapshot", "create", "clean-state"])
@@ -65,8 +50,7 @@ def test_restore_with_yes_flag_succeeds(tmp_path, monkeypatch, test_db_config, t
     _cleanup_prev_databases(test_db_config, test_db_password)
 
 
-def test_restore_interactive_confirm_yes(tmp_path, monkeypatch, test_db_config, test_db_password):
-    _init_project(tmp_path, monkeypatch)
+def test_restore_interactive_confirm_yes(igra_project, monkeypatch, test_db_config, test_db_password):
     monkeypatch.setenv("IGRA_DB_PASSWORD", test_db_password)
 
     runner.invoke(app, ["snapshot", "create", "clean-state"])
@@ -80,9 +64,8 @@ def test_restore_interactive_confirm_yes(tmp_path, monkeypatch, test_db_config, 
 
 
 def test_restore_interactive_confirm_no_cancels(
-    tmp_path, monkeypatch, test_db_config, test_db_password
+    igra_project, monkeypatch, test_db_config, test_db_password
 ):
-    _init_project(tmp_path, monkeypatch)
     monkeypatch.setenv("IGRA_DB_PASSWORD", test_db_password)
 
     runner.invoke(app, ["snapshot", "create", "clean-state"])
@@ -93,8 +76,7 @@ def test_restore_interactive_confirm_no_cancels(
     assert "cancelled" in result.stdout.lower()
 
 
-def test_restore_nonexistent_snapshot_fails(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_restore_nonexistent_snapshot_fails(igra_project, monkeypatch):
     monkeypatch.setenv("IGRA_DB_PASSWORD", "igra_dev_pass")
 
     result = runner.invoke(app, ["snapshot", "restore", "does-not-exist", "--yes"])

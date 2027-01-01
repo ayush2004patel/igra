@@ -9,22 +9,7 @@ from igra.cli import app
 runner = CliRunner()
 
 
-def _init_project(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    runner.invoke(
-        app,
-        [
-            "init",
-            "--host", "localhost",
-            "--port", "5432",
-            "--dbname", "igra_dev_test",
-            "--user", "igra_dev",
-        ],
-    )
-
-
-def test_list_empty_shows_no_snapshots_message(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_list_empty_shows_no_snapshots_message(igra_project, monkeypatch):
     monkeypatch.setenv("IGRA_DB_PASSWORD", "igra_dev_pass")
 
     result = runner.invoke(app, ["snapshot", "list"])
@@ -33,8 +18,7 @@ def test_list_empty_shows_no_snapshots_message(tmp_path, monkeypatch):
     assert "No snapshots found" in result.stdout
 
 
-def test_list_shows_created_snapshots(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_list_shows_created_snapshots(igra_project, monkeypatch):
     monkeypatch.setenv("IGRA_DB_PASSWORD", "igra_dev_pass")
 
     runner.invoke(app, ["snapshot", "create", "alpha"])

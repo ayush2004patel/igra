@@ -115,9 +115,8 @@ pip install -e ".[dev]"
 Tests run against a real PostgreSQL database (not mocks) — see [`docs/TESTING.md`](docs/TESTING.md).
 
 ```bash
-# Requires a local PostgreSQL instance with:
-#   user: igra_dev / password: igra_dev_pass
-#   database: igra_dev_test (with a seeded `customers` table)
+# Requires the PostgreSQL server programs (initdb, pg_ctl) to be installed.
+# The tests start their own temporary server, not one you already run.
 
 pytest tests/ -v
 ruff check src/ tests/
