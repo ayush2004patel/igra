@@ -2,7 +2,9 @@
 
 **Companion to:** `PRD.md` (what/why) and `ARCHITECTURE.md` (how).
 **This document defines the internal data contracts** — the shape of information IGRA reads, writes, and passes between components. No implementation code.
-**Status:** Draft v1.0 — MVP data model
+**Status:** v1.1 — MVP data model, updated for the v0.1.1 remediation
+
+> **Implementation status:** this document describes the approved v0.1.1 behavior. Parts of it are not implemented yet. [`REMEDIATION.md`](REMEDIATION.md) records which ticket delivers each part and its progress.
 
 ---
 
@@ -32,7 +34,7 @@ The logical unit IGRA operates on. On disk, it is a directory; in memory, it is 
 
 | Field | Type | Description |
 |---|---|---|
-| `name` | string | Human-readable, unique identifier (directory name) |
+| `name` | string | Human-readable, unique identifier (directory name). Allowed names: ARCHITECTURE.md §5.1 |
 | `metadata` | `SnapshotMetadata` | See §3 |
 | `dump_path` | path | Location of `dump.pgcustom` |
 | `checksum_path` | path | Location of `checksum.sha256` |
@@ -64,7 +66,7 @@ One entry per table captured, nested inside `SnapshotMetadata.tables`.
 |---|---|---|
 | `schema_name` | string | e.g. `public` |
 | `table_name` | string | Table name |
-| `row_count` | integer | Row count at capture time |
+| `row_count` | integer | Row count in the same database snapshot as the dump (ARCHITECTURE.md §7.1) |
 
 This is the sole data source for row-count-level diffing (§7) — no dump inspection needed for that comparison.
 
@@ -76,7 +78,9 @@ This is the sole data source for row-count-level diffing (§7) — no dump inspe
 |---|---|---|
 | `algorithm` | string | Fixed as `sha256` in MVP |
 | `checksum` | string (hex) | Digest of `dump.pgcustom` |
-| `computed_at` | timestamp | When the checksum was generated (capture time) |
+| `computed_at` | timestamp | When the checksum was generated. In memory only: after loading, it is the checksum file's modification time |
+
+On disk the record is one line, `<algorithm>:<checksum>`.
 
 > Corresponds to ARCHITECTURE.md §8 (Checksum / Integrity Verification). Recomputed and compared, never trusted blindly, before any restore.
 
@@ -112,14 +116,15 @@ DiffResult
 | `added_objects` | list of `SchemaObjectRef` | Present in B, not in A |
 | `removed_objects` | list of `SchemaObjectRef` | Present in A, not in B |
 | `common_objects` | list of `SchemaObjectRef` | Present in both (informational) |
+| `changed_objects` | list of `SchemaObjectRef` | Present in both with different definitions. **Not added until the 3.2a prototype is approved** |
 
 **`SchemaObjectRef`**
 
 | Field | Type | Description |
 |---|---|---|
-| `object_type` | string | e.g. `table`, `index`, `constraint`, `sequence` |
+| `object_type` | string | `table`, `view`, `materialized view`, `index`, `constraint`, `foreign key`, `sequence`, `function`, `trigger` or `type` |
 | `schema_name` | string | e.g. `public` |
-| `object_name` | string | Name of the object |
+| `object_name` | string | Name of the object. Includes the table for constraints and triggers, and the argument types for functions |
 
 ### 7.2 `RowCountDiff`
 
@@ -146,7 +151,17 @@ Returned after `igra snapshot restore <name>` completes or aborts. Reflects the 
 | `validation_passed` | boolean | Whether the scratch database passed structural validation |
 | `replacement_completed` | boolean | Whether the target database was replaced |
 | `failure_stage` | string or null | Which stage failed, if any (`checksum`, `scratch_restore`, `validation`, `replacement`) |
-| `target_database_state` | string | One of: `untouched`, `replaced` — never a third, ambiguous value, per the safety model in ARCHITECTURE.md §11 |
+| `failure_reason` | string or null | The underlying error or validation summary, without the password |
+| `previous_database` | string or null | Name of the kept previous database, when the target was replaced |
+| `warnings` | list of string | Problems that do not change the outcome, such as a scratch database that could not be dropped |
+| `target_database_state` | string | One of: `untouched`, `replaced`, `unknown` |
+
+**Rules:**
+
+- `unknown` is allowed only when the connection was lost during commit and the actual state could not be verified (ARCHITECTURE.md §11.1). Every other failure reports `untouched`.
+- `replaced` always means `replacement_completed` is true and `failure_stage` is null, including when a later step produced a warning.
+- `unknown` always has `failure_stage` = `replacement` and `replacement_completed` = false, meaning "not confirmed".
+- Missing or invalid metadata or checksum files are reported at stage `checksum`. Failure to copy the target's settings is reported at stage `replacement`.
 
 ---
 
@@ -167,6 +182,8 @@ Returned by `igra status`.
 
 ```
 .igra/
+├── config.toml                →  connection settings, no password
+├── lock                       →  project lock, no data
 └── snapshots/
     └── <snapshot-name>/
         ├── dump.pgcustom      →  DumpArchive
@@ -174,7 +191,7 @@ Returned by `igra status`.
         └── checksum.sha256    →  IntegrityRecord
 ```
 
-Every file on disk maps to exactly one entity defined above — there is no data stored outside this model.
+Every file in a snapshot directory maps to exactly one entity defined above — there is no data stored outside this model.
 
 ---
 

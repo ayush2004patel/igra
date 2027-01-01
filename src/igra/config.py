@@ -11,10 +11,15 @@ import getpass
 import os
 import sys
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import BinaryIO
 
 import tomli_w
 from pydantic import BaseModel
+
+from igra.files import open_directory, open_file
 
 IGRA_DIR_NAME = ".igra"
 CONFIG_FILE_NAME = "config.toml"
@@ -50,7 +55,19 @@ def config_path(project_dir: Path | None = None) -> Path:
 
 
 def config_exists(project_dir: Path | None = None) -> bool:
-    return config_path(project_dir).is_file()
+    try:
+        with _open_config(project_dir):
+            return True
+    except FileNotFoundError:
+        return False
+
+
+@contextmanager
+def _open_config(project_dir: Path | None) -> Iterator[BinaryIO]:
+    """Open config.toml, refusing links to it or to .igra."""
+    base = project_dir or Path.cwd()
+    with open_directory(base, IGRA_DIR_NAME) as dir_fd, open_file(CONFIG_FILE_NAME, dir_fd) as f:
+        yield f
 
 
 def save_config(config: IgraConfig, project_dir: Path | None = None) -> Path:
@@ -58,26 +75,33 @@ def save_config(config: IgraConfig, project_dir: Path | None = None) -> Path:
 
     Password is never written - IgraConfig has no password field by design.
     """
-    target_dir = igra_dir(project_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    path = config_path(project_dir)
     data = config.model_dump(mode="json")
-    with open(path, "wb") as f:
-        tomli_w.dump(data, f)
-    return path
+    base = project_dir or Path.cwd()
+    try:
+        with (
+            open_directory(base, IGRA_DIR_NAME, create=True) as dir_fd,
+            open_file(CONFIG_FILE_NAME, dir_fd, create=True) as f,
+        ):
+            tomli_w.dump(data, f)
+    except FileExistsError as exc:
+        raise ConfigError(f"{config_path(project_dir)} already exists.") from exc
+    return config_path(project_dir)
 
 
 def load_config(project_dir: Path | None = None) -> IgraConfig:
     path = config_path(project_dir)
-    if not path.is_file():
+    try:
+        with _open_config(project_dir) as f:
+            content = f.read()
+    except FileNotFoundError as exc:
         raise ConfigError(
             f"No IGRA configuration found at {path}. Run 'igra init' first."
-        )
+        ) from exc
+    except OSError as exc:
+        raise ConfigError(f"Could not read {path}: {exc}") from exc
     try:
-        with open(path, "rb") as f:
-            raw = tomllib.load(f)
-        return IgraConfig.model_validate(raw)
-    except (tomllib.TOMLDecodeError, Exception) as exc:
+        return IgraConfig.model_validate(tomllib.loads(content.decode()))
+    except ValueError as exc:
         raise ConfigError(f"Invalid configuration at {path}: {exc}") from exc
 
 

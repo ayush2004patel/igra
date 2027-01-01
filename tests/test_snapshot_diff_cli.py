@@ -10,24 +10,9 @@ from igra.cli import app
 runner = CliRunner()
 
 
-def _init_project(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    runner.invoke(
-        app,
-        [
-            "init",
-            "--host", "localhost",
-            "--port", "5432",
-            "--dbname", "igra_dev_test",
-            "--user", "igra_dev",
-        ],
-    )
-
-
 def test_diff_detects_added_table_and_row_change(
-    tmp_path, monkeypatch, test_db_config, test_db_password
+    igra_project, monkeypatch, test_db_config, test_db_password
 ):
-    _init_project(tmp_path, monkeypatch)
     monkeypatch.setenv("IGRA_DB_PASSWORD", test_db_password)
 
     runner.invoke(app, ["snapshot", "create", "before"])
@@ -52,8 +37,7 @@ def test_diff_detects_added_table_and_row_change(
             conn.commit()
 
 
-def test_diff_identical_snapshots_reports_no_differences(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_diff_identical_snapshots_reports_no_differences(igra_project, monkeypatch):
     monkeypatch.setenv("IGRA_DB_PASSWORD", "igra_dev_pass")
 
     runner.invoke(app, ["snapshot", "create", "a"])
@@ -65,8 +49,7 @@ def test_diff_identical_snapshots_reports_no_differences(tmp_path, monkeypatch):
     assert "No differences found" in result.stdout
 
 
-def test_diff_nonexistent_snapshot_fails(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_diff_nonexistent_snapshot_fails(igra_project, monkeypatch):
     monkeypatch.setenv("IGRA_DB_PASSWORD", "igra_dev_pass")
 
     runner.invoke(app, ["snapshot", "create", "a"])

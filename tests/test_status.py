@@ -9,22 +9,7 @@ from igra.cli import app
 runner = CliRunner()
 
 
-def _init_project(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    runner.invoke(
-        app,
-        [
-            "init",
-            "--host", "localhost",
-            "--port", "5432",
-            "--dbname", "igra_dev_test",
-            "--user", "igra_dev",
-        ],
-    )
-
-
-def test_status_success(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_status_success(igra_project, monkeypatch):
     monkeypatch.setenv("IGRA_DB_PASSWORD", "igra_dev_pass")
 
     result = runner.invoke(app, ["status"])
@@ -36,8 +21,7 @@ def test_status_success(tmp_path, monkeypatch):
     assert "Snapshots" in result.stdout
 
 
-def test_status_wrong_password_fails(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_status_wrong_password_fails(igra_project, monkeypatch):
     monkeypatch.setenv("IGRA_DB_PASSWORD", "wrong-password")
 
     result = runner.invoke(app, ["status"])
@@ -55,8 +39,7 @@ def test_status_not_initialized_fails(tmp_path, monkeypatch):
     assert "igra init" in result.stdout
 
 
-def test_status_no_password_available_fails(tmp_path, monkeypatch):
-    _init_project(tmp_path, monkeypatch)
+def test_status_no_password_available_fails(igra_project, monkeypatch):
     monkeypatch.delenv("IGRA_DB_PASSWORD", raising=False)
 
     result = runner.invoke(app, ["status"], input="")

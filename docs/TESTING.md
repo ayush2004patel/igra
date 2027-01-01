@@ -3,6 +3,8 @@
 **Sources of truth:** `PRD.md` (safety requirements), `ARCHITECTURE.md` (failure modes, restore stages), `DATA-MODEL.md` (result shapes to assert against), `CLI-SPEC.md` (exit codes), `ROADMAP.md` (Week 4 scope).
 **Purpose:** define what must be tested and why — not test code itself.
 
+> **Implementation status:** requirements marked with a ticket number are not met yet. [`REMEDIATION.md`](REMEDIATION.md) tracks progress.
+
 ---
 
 ## 1. Testing Principles
@@ -46,6 +48,9 @@ Safety tests
 | Requirement | Detail |
 |---|---|
 | Database | A disposable, local PostgreSQL instance used only for tests — never a developer's real project database |
+| Default server | The suite starts a private cluster in a temporary directory on a free port, and removes it afterwards |
+| Existing server | Used only when `IGRA_TEST_PG_HOST`, `IGRA_TEST_PG_PORT` and `IGRA_TEST_PG_TOKEN` are all set, the server's `postgres` database carries the comment `igra-disposable:<token>`, and it holds no databases other than `postgres` and `igra_dev_test` |
+| Identity check | Server identity is verified before setup and again before each database test. An unverified server is refused; there is no default host or port |
 | Provisioning | Test-only concern; not a runtime dependency of IGRA itself (per ARCHITECTURE — IGRA has no Docker dependency in its product scope) |
 | Isolation | Each test run uses its own database name/schema to avoid cross-test interference |
 | CI | GitHub Actions with a Postgres service container, per ROADMAP §5 |
@@ -102,7 +107,28 @@ Directly enumerated from ARCHITECTURE §11 and §13. Each row below is a require
 | Source database unreachable during capture | No snapshot written (no partial state) | N/A (capture, not restore) | ARCHITECTURE §13 |
 | `pg_dump` fails mid-capture | Partial dump discarded | N/A | ARCHITECTURE §13 |
 
-**Explicitly required, per ROADMAP §3:** a test attempting to observe behavior during the **replacement stage** itself, since ARCHITECTURE §13 flags this as an unresolved risk area. This test's job is to characterize actual behavior (even if imperfect) so `CLI-SPEC.md §11`'s `TBD` on replacement-failure exit code can be resolved with evidence, not guesswork.
+The validation row must be tested through the `restore` command path, not only by calling the validation function (ticket 1.3).
+
+**Also required before `v0.1.1`:**
+
+| Area | Cases | Expected | Ticket |
+|---|---|---|---|
+| Path containment | Empty, `.`, `..`, `../..`, absolute and separator-containing names, against every command that takes a name | Exit `2`; sentinel files outside are never read, written or deleted | 1.1 |
+| Symbolic links | `.igra`, `config.toml`, `snapshots`, a snapshot directory, and a file inside one | Refused; link targets unchanged | 1.1 |
+| Filesystem races | A directory or file replaced by a link, moved away, or replaced by another one, after it was checked | The replacement is never read, written or deleted; a moved capture is not reported as successful | 1.1 |
+| Hard links | A snapshot file or `config.toml` linked to a file elsewhere | The other file keeps its content | 1.1 |
+| Dump edited in place | The open dump file is overwritten between the checksum and the swap | `untouched`, exit `4` | 1.3 |
+| Concurrent operations | Every conflicting pair in ARCHITECTURE §5.3, within one project and across two projects using the same database; a holder killed mid-operation; a role with no access beyond what `create` needs today; the lock lost during a capture or restore; a linked, hard-linked or replaced lock file | Immediate failure, nothing changed, locks released | 1.4 |
+| Swap, before commit | Failure before, between and after the renames; process killed; a session that cannot be terminated | `untouched`, original OID still under the target name | 1.2 |
+| Lock handoff | Captures and restores competing during the swap; IGRA's lock session killed before, between and after the two confirmations; a rename that completes before anything was confirmed | No capture or second restore ever overlaps the swap; no commit without both confirmations | 1.2 |
+| Swap, reconnecting clients | 8 clients reconnecting continuously, repeated | `replaced` every time | 1.2 |
+| Swap, after commit | Error during a later step | `replaced`, exit `0`, warning shown | 1.3 |
+| Swap, ambiguous commit | Connection lost during commit, where the transaction committed, aborted, was still in progress, or could not be checked | Verified state, or `unknown` with exit `5` and nothing deleted | 1.3 |
+| Interruption | Ctrl-C at each restore stage and during capture | No scratch database, no partial snapshot | 1.3, 2.4 |
+| Concurrent writes | Insert, delete and truncate during capture | Snapshot restores successfully | 2.1 |
+| Concurrent DDL | Create, alter and drop a table; change a function or view | Consistent snapshot, or exit `1` with none written | 2.1 |
+| Settings preserved | Each item in ARCHITECTURE §10.2, and one the role cannot apply | Identical before and after, or `untouched` | 2.2 |
+| Secrets | Every error path that handles the password | Password never in output | 2.3 |
 
 ---
 
@@ -133,8 +159,8 @@ Consistent with ARCHITECTURE §16 and PRD §10 — do not build test coverage fo
 
 | Area | Expectation |
 |---|---|
-| Safety-critical paths (§7) | 100% of enumerated failure paths must have a passing test before `v0.1.0` |
+| Safety-critical paths (§7) | 100% of enumerated failure paths must have a passing test before `v0.1.1` |
 | Core commands (§6) | Every MVP command has at least one integration test |
 | Unit-testable logic (§5) | High coverage expected; exact percentage not mandated |
 
-`v0.1.0` (per ROADMAP §8) must not ship if any safety test in §7 is failing or missing.
+`v0.1.1` (per ROADMAP §8) must not ship if any safety test in §7 is failing or missing. Each bug fix starts with a test that fails because of the bug.
