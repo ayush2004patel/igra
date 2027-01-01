@@ -30,7 +30,7 @@
 | 4.1 | Minimal adapter boundary | M | Milestones 1–3 | Deferred to a future release |
 | 4.2 | CI coverage and lock file | S | 0.1 | Deferred to a future release |
 | 4.3 | Documentation and safety audit | S | all fixes | **Done** for the v0.1.1 scope |
-| 4.4 | Package and release v0.1.1 | S | everything above | GitHub release prepared, needs approval; PyPI deferred to a future release |
+| 4.4 | Package and release v0.1.1 | S | everything above | **Done** for GitHub; PyPI deferred to a future release |
 
 The v0.1.1 scope is closed (D25). Deferred tickets are not required for this release; only a release-blocking issue reopens it.
 

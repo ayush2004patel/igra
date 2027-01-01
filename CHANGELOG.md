@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 (unreleased)
+## 0.1.1 (2027-01-01)
 
 Safety release. Do not use 0.1.0.
 
