@@ -34,11 +34,11 @@ from igra.config import DatabaseConfig
 from igra.integrity import IntegrityError, load_integrity_record, verify_checksum
 from igra.metadata import SnapshotMetadata, load_metadata
 from igra.storage import (
-    SnapshotNotFoundError,
-    checksum_path,
-    dump_path,
-    metadata_path,
-    snapshot_exists,
+    CHECKSUM_FILE_NAME,
+    DUMP_FILE_NAME,
+    METADATA_FILE_NAME,
+    SnapshotFiles,
+    open_snapshot,
 )
 from igra.validation import validate_restored_database
 
@@ -82,16 +82,19 @@ def restore_snapshot(
     Returns a RestoreResult reflecting exactly which stage was reached,
     regardless of success or failure.
     """
-    if not snapshot_exists(name):
-        raise SnapshotNotFoundError(f"No snapshot named '{name}' exists.")
+    # Each file is opened once and used through the whole restore, so the
+    # bytes given to pg_restore are the bytes whose checksum was verified.
+    with open_snapshot(name) as snapshot:
+        return _restore_opened_snapshot(name, snapshot, config, password)
 
-    dump_file = dump_path(name)
-    checksum_file = checksum_path(name)
-    meta_file = metadata_path(name)
 
+def _restore_opened_snapshot(
+    name: str, snapshot: SnapshotFiles, config: DatabaseConfig, password: str
+) -> RestoreResult:
     # --- Stage 1: checksum verification ---
     try:
-        record = load_integrity_record(checksum_file)
+        dump_file = snapshot.open(DUMP_FILE_NAME)
+        record = load_integrity_record(snapshot.open(CHECKSUM_FILE_NAME))
         checksum_ok = verify_checksum(dump_file, record)
     except (IntegrityError, OSError):
         return RestoreResult(
@@ -115,7 +118,7 @@ def restore_snapshot(
             target_database_state=TARGET_STATE_UNTOUCHED,
         )
 
-    metadata: SnapshotMetadata = load_metadata(meta_file)
+    metadata: SnapshotMetadata = load_metadata(snapshot.open(METADATA_FILE_NAME))
     scratch_name = _scratch_db_name(name)
 
     # --- Stage 2 + 3: create scratch DB, pg_restore into it ---

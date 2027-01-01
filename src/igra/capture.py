@@ -7,19 +7,27 @@ directory is deleted and the original error is propagated.
 
 from __future__ import annotations
 
+import os
+
 import psycopg
 
 from igra.adapter.postgres import DumpError, dump_database
 from igra.config import DatabaseConfig
+from igra.files import UnsafePathError
 from igra.integrity import build_integrity_record, save_integrity_record
 from igra.metadata import SnapshotMetadata, build_metadata, save_metadata
 from igra.storage import (
+    CHECKSUM_FILE_NAME,
+    DUMP_FILE_NAME,
+    METADATA_FILE_NAME,
     SnapshotAlreadyExistsError,
-    checksum_path,
+    SnapshotFiles,
+    SnapshotMovedError,
+    SnapshotNotFoundError,
     create_snapshot_directory,
     delete_snapshot_directory,
-    dump_path,
-    metadata_path,
+    open_snapshot,
+    require_in_place,
 )
 
 
@@ -52,25 +60,53 @@ def create_snapshot(
         raise CaptureError(str(exc)) from exc
 
     try:
-        dump_target = dump_path(name)
+        with open_snapshot(name) as snapshot:
+            return _fill_snapshot(name, snapshot, config, password, conn)
+    except SnapshotNotFoundError as exc:
+        raise CaptureError(f"Snapshot capture failed: {exc}") from exc
+
+
+def _fill_snapshot(
+    name: str,
+    snapshot: SnapshotFiles,
+    config: DatabaseConfig,
+    password: str,
+    conn: psycopg.Connection,
+) -> SnapshotMetadata:
+    try:
+        dump_target = snapshot.create(DUMP_FILE_NAME)
         dump_database(config, password, dump_target)
 
         metadata = build_metadata(
             name=name,
             config=config,
             conn=conn,
-            dump_size_bytes=dump_target.stat().st_size,
+            dump_size_bytes=os.fstat(dump_target.fileno()).st_size,
         )
-        save_metadata(metadata, metadata_path(name))
+        save_metadata(metadata, snapshot.create(METADATA_FILE_NAME))
 
-        integrity_record = build_integrity_record(dump_target)
-        save_integrity_record(integrity_record, checksum_path(name))
+        integrity_record = build_integrity_record(snapshot.open(DUMP_FILE_NAME))
+        save_integrity_record(integrity_record, snapshot.create(CHECKSUM_FILE_NAME))
+        require_in_place(name, snapshot)
 
+    except UnsafePathError:
+        # The directory was replaced; what is there now is not ours to delete.
+        raise
     except DumpError as exc:
-        delete_snapshot_directory(name)
-        raise CaptureError(f"Snapshot capture failed during dump: {exc}") from exc
+        note = _discard(name, snapshot)
+        raise CaptureError(f"Snapshot capture failed during dump: {exc}{note}") from exc
     except Exception as exc:
-        delete_snapshot_directory(name)
-        raise CaptureError(f"Snapshot capture failed: {exc}") from exc
+        note = _discard(name, snapshot)
+        raise CaptureError(f"Snapshot capture failed: {exc}{note}") from exc
 
     return metadata
+
+
+def _discard(name: str, snapshot: SnapshotFiles) -> str:
+    """Delete a failed capture, unless something else now has its name."""
+    try:
+        require_in_place(name, snapshot)
+    except SnapshotMovedError:
+        return " The snapshot directory was moved or replaced, so its files were not removed."
+    delete_snapshot_directory(name)
+    return ""

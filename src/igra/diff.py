@@ -14,7 +14,9 @@ from __future__ import annotations
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
+from igra.files import open_binary
 from igra.metadata import SnapshotMetadata
 
 # Schema object types this diff engine understands. Other pg_restore -l
@@ -58,19 +60,21 @@ class DiffResult:
     row_count_diffs: list[RowCountDiff]
 
 
-def get_toc_entries(dump_path: Path) -> list[SchemaObjectRef]:
+def get_toc_entries(dump_path: Path | BinaryIO) -> list[SchemaObjectRef]:
     """Return the recognized schema objects in a dump's table of contents.
 
     Uses `pg_restore -l`, which lists archive contents without ever
     restoring anything (ARCHITECTURE.md section 9).
     """
     try:
-        result = subprocess.run(
-            ["pg_restore", "-l", str(dump_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with open_binary(dump_path, "rb") as dump:
+            result = subprocess.run(
+                ["pg_restore", "-l"],
+                stdin=dump,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
     except FileNotFoundError as exc:
         raise DiffError(
             "pg_restore was not found on PATH. Is PostgreSQL client tools installed?"

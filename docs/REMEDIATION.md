@@ -12,7 +12,7 @@
 |---|---|---|---|---|
 | 0.1 | Isolate the integration tests | M | — | **Done**, approved |
 | 0.2 | Settle the specifications | S | — | **Done**, approved |
-| 1.1 | Contain snapshot paths | S | 0.1, 0.2 | Not started |
+| 1.1 | Contain snapshot paths | S | 0.1, 0.2 | **Done**, approved |
 | 1.4 | Prevent conflicting operations | M | 1.1 | Not started; starts with a prototype |
 | 1.2 | Transactional swap | M | 1.4 | Not started |
 | 1.3 | Accurate outcomes and cleanup | M | 1.2 | Not started |
@@ -94,6 +94,7 @@ Work order follows the table. Update this table when a ticket changes state.
 | Exit codes differ from the specification; corrupt metadata causes tracebacks | Medium | 3.3 |
 | Engine modules bypass the adapter boundary | Medium | 4.1 |
 | `uv.lock` is an empty stub for the wrong Python version; no type-check in CI | Medium | 4.2 |
+| A dump edited in place after its checksum was verified is restored and reported as successful | Medium | 1.3 |
 | Required safety tests missing | Release blocker | 1.2, 1.3, 4.3 |
 | The suite could run against a developer's real server | Critical (tests) | 0.1 |
 
@@ -113,10 +114,12 @@ Work order follows the table. Update this table when a ticket changes state.
 
 ### Milestone 1 — Critical data safety
 
-**1.1 Contain snapshot paths**
+**1.1 Contain snapshot paths — done**
 - **Scope:** ARCHITECTURE §5.1 in `storage.py`, with errors mapped in `cli.py`.
 - **Done when:** every unsafe name or link exits `2` and changes nothing; older contained names can still be listed, shown, compared, restored and deleted.
-- **Tests:** TESTING §7, path containment and symbolic links.
+- **Tests:** TESTING §7, path containment, symbolic links, hard links and filesystem races.
+- **Implementation:** `files.py` opens each directory without following links, and all later access goes through that open directory. Restore gives `pg_restore` the same open file whose checksum it verified.
+- **Left to later tickets:** a snapshot that does not exist still exits `3` (3.3); two restores in the same second collide on the previous-database name (2.6).
 
 **1.4 Prevent conflicting operations**
 - **Scope:** ARCHITECTURE §5.3. Prototype database-level coordination first and present the design for approval, then implement it with the project lock.
@@ -130,7 +133,7 @@ Work order follows the table. Update this table when a ticket changes state.
 - **Tests:** TESTING §7, swap before commit and reconnecting clients.
 
 **1.3 Accurate outcomes and cleanup**
-- **Scope:** ARCHITECTURE §11.1, and scratch cleanup after failures and Ctrl-C.
+- **Scope:** ARCHITECTURE §11.1, and scratch cleanup after failures and Ctrl-C. Also verify the checksum again after `pg_restore` and before the swap (ARCHITECTURE §8.1).
 - **Done when:** the reported state always matches the server, `unknown` appears only when verification is impossible, and a leftover scratch database is named.
 - **Tests:** TESTING §7, swap after commit, ambiguous commit, interruption, and validation failure through `restore`.
 

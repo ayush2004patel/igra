@@ -210,7 +210,7 @@ igra snapshot restore <name> [--yes]
 | Invalid or unsafe snapshot name or path | `untouched` | `2` |
 | Server unreachable or target database missing before the restore starts | `untouched` | `3` |
 | Another IGRA operation conflicts | `untouched` | `1` |
-| Checksum failed, or snapshot files missing or corrupted | `untouched` | `4` |
+| Checksum failed, or snapshot files missing or corrupted, including a dump that changed during the restore | `untouched` | `4` |
 | Scratch restore failed | `untouched` | `1` |
 | Validation failed | `untouched` | `1` |
 | Target settings could not be copied | `untouched` | `1` |

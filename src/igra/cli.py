@@ -6,8 +6,12 @@ Remaining subcommands (status, snapshot) are added in later steps.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import wraps
+
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from igra import __version__
@@ -32,15 +36,19 @@ from igra.diff import (
     compute_schema_diff,
     get_toc_entries,
 )
-from igra.metadata import load_metadata
+from igra.files import UnsafePathError
+from igra.metadata import SnapshotMetadata, load_metadata
 from igra.restore import restore_snapshot
 from igra.storage import (
+    DUMP_FILE_NAME,
+    METADATA_FILE_NAME,
     SnapshotNotFoundError,
     delete_snapshot_directory,
-    dump_path,
     list_snapshot_names,
-    metadata_path,
+    open_snapshot,
     snapshot_exists,
+    validate_new_snapshot_name,
+    validate_snapshot_name,
 )
 
 console = Console()
@@ -57,6 +65,26 @@ snapshot_app = typer.Typer(
     help="Manage database state snapshots.",
 )
 app.add_typer(snapshot_app, name="snapshot")
+
+
+def _refuse_unsafe_paths(command: Callable[..., None]) -> Callable[..., None]:
+    """Report an unsafe snapshot name or path as invalid usage (exit code 2)."""
+
+    @wraps(command)
+    def wrapper(*args: object, **kwargs: object) -> None:
+        try:
+            command(*args, **kwargs)
+        except UnsafePathError as exc:
+            typer.secho(str(exc), fg=typer.colors.RED)
+            raise typer.Exit(code=2) from exc
+
+    return wrapper
+
+
+def _read_metadata(name: str) -> SnapshotMetadata:
+    with open_snapshot(name) as snapshot:
+        return load_metadata(snapshot.open(METADATA_FILE_NAME))
+
 
 def _version_callback(value: bool) -> None:
     if value:
@@ -78,6 +106,7 @@ def main(
 
 
 @app.command()
+@_refuse_unsafe_paths
 def init(
     host: str = typer.Option(None, "--host", help="PostgreSQL host."),
     port: int = typer.Option(None, "--port", help="PostgreSQL port."),
@@ -115,16 +144,8 @@ def init(
     typer.echo("Note: database password is not stored. Set IGRA_DB_PASSWORD "
                "or you will be prompted when needed.")
 
-def _count_snapshots() -> int:
-    from pathlib import Path
-
-    snapshots_dir = Path.cwd() / ".igra" / "snapshots"
-    if not snapshots_dir.is_dir():
-        return 0
-    return len([p for p in snapshots_dir.iterdir() if p.is_dir()])
-
-
 @app.command()
+@_refuse_unsafe_paths
 def status() -> None:
     """Show IGRA connectivity and basic database info."""
     try:
@@ -146,7 +167,7 @@ def status() -> None:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=3) from exc
 
-    snapshot_count = _count_snapshots()
+    snapshot_count = len(list_snapshot_names())
 
     table = Table(show_header=False, box=None)
     table.add_column(style="bold")
@@ -158,10 +179,12 @@ def status() -> None:
     console.print(table)
 
 @snapshot_app.command("create")
+@_refuse_unsafe_paths
 def snapshot_create(
     name: str = typer.Argument(..., help="Name for the new snapshot."),
 ) -> None:
     """Capture the current database state as a named snapshot."""
+    validate_new_snapshot_name(name)
     try:
         config = load_config()
     except ConfigError as exc:
@@ -195,6 +218,7 @@ def snapshot_create(
     console.print(table)
     
 @snapshot_app.command("restore")
+@_refuse_unsafe_paths
 def snapshot_restore(
     name: str = typer.Argument(..., help="Name of the snapshot to restore."),
     yes: bool = typer.Option(
@@ -207,6 +231,7 @@ def snapshot_restore(
     Per ARCHITECTURE.md, this is a staged, validated restore - NOT
     atomic. See the printed result for exactly which stage completed.
     """
+    validate_snapshot_name(name)
     try:
         config = load_config()
     except ConfigError as exc:
@@ -248,7 +273,7 @@ def snapshot_restore(
     console.print(table)
 
     if result.replacement_completed:
-        console.print(f"[green]Snapshot '{name}' restored successfully.[/green]")
+        console.print(f"[green]Snapshot '{escape(name)}' restored successfully.[/green]")
         raise typer.Exit(code=0)
 
     console.print(
@@ -257,6 +282,7 @@ def snapshot_restore(
     raise typer.Exit(code=1)
     
 @snapshot_app.command("list")
+@_refuse_unsafe_paths
 def snapshot_list() -> None:
     """List all stored snapshots."""
     try:
@@ -278,21 +304,25 @@ def snapshot_list() -> None:
 
     for name in names:
         try:
-            meta = load_metadata(metadata_path(name))
-            table.add_row(meta.name, str(meta.created_at), str(meta.dump_size_bytes))
+            meta = _read_metadata(name)
+            table.add_row(escape(meta.name), str(meta.created_at), str(meta.dump_size_bytes))
+        except UnsafePathError:
+            table.add_row(escape(name), "[dim](refused: symbolic link or unsafe file)[/dim]", "-")
         except (OSError, ValueError):
             # OSError: metadata.json missing/unreadable. ValueError: JSON
             # parse or pydantic validation failure. Either way, don't let
             # one broken snapshot's metadata crash the whole list command.
-            table.add_row(name, "[dim](metadata unreadable)[/dim]", "-")
+            table.add_row(escape(name), "[dim](metadata unreadable)[/dim]", "-")
 
     console.print(table)
 
 @snapshot_app.command("show")
+@_refuse_unsafe_paths
 def snapshot_show(
     name: str = typer.Argument(..., help="Name of the snapshot to inspect."),
 ) -> None:
     """Show detailed metadata for a single snapshot."""
+    validate_snapshot_name(name)
     try:
         load_config()
     except ConfigError as exc:
@@ -304,7 +334,7 @@ def snapshot_show(
         raise typer.Exit(code=3)
 
     try:
-        meta = load_metadata(metadata_path(name))
+        meta = _read_metadata(name)
     except (OSError, ValueError) as exc:
         typer.secho(f"Could not read metadata for '{name}': {exc}", fg=typer.colors.RED)
         raise typer.Exit(code=3) from exc
@@ -312,7 +342,7 @@ def snapshot_show(
     info_table = Table(show_header=False, box=None)
     info_table.add_column(style="bold")
     info_table.add_column()
-    info_table.add_row("Name", meta.name)
+    info_table.add_row("Name", escape(meta.name))
     info_table.add_row("ID", meta.id)
     info_table.add_row("Created", str(meta.created_at))
     info_table.add_row("Source database", meta.source_database)
@@ -329,11 +359,14 @@ def snapshot_show(
     console.print(tables_table)
 
 @snapshot_app.command("diff")
+@_refuse_unsafe_paths
 def snapshot_diff(
     snapshot_a: str = typer.Argument(..., help="First snapshot name."),
     snapshot_b: str = typer.Argument(..., help="Second snapshot name."),
 ) -> None:
     """Compare two snapshots: schema differences and row count changes."""
+    validate_snapshot_name(snapshot_a)
+    validate_snapshot_name(snapshot_b)
     try:
         load_config()
     except ConfigError as exc:
@@ -346,19 +379,22 @@ def snapshot_diff(
             raise typer.Exit(code=3)
 
     try:
-        entries_a = get_toc_entries(dump_path(snapshot_a))
-        entries_b = get_toc_entries(dump_path(snapshot_b))
+        with open_snapshot(snapshot_a) as files_a, open_snapshot(snapshot_b) as files_b:
+            entries_a = get_toc_entries(files_a.open(DUMP_FILE_NAME))
+            entries_b = get_toc_entries(files_b.open(DUMP_FILE_NAME))
     except DiffError as exc:
         typer.secho(str(exc), fg=typer.colors.RED)
         raise typer.Exit(code=3) from exc
 
     schema_result = compute_schema_diff(entries_a, entries_b)
 
-    meta_a = load_metadata(metadata_path(snapshot_a))
-    meta_b = load_metadata(metadata_path(snapshot_b))
+    meta_a = _read_metadata(snapshot_a)
+    meta_b = _read_metadata(snapshot_b)
     row_diffs = compute_row_count_diff(meta_a, meta_b)
 
-    console.print(f"Comparing [bold]'{snapshot_a}'[/bold] -> [bold]'{snapshot_b}'[/bold]\n")
+    console.print(
+        f"Comparing [bold]'{escape(snapshot_a)}'[/bold] -> [bold]'{escape(snapshot_b)}'[/bold]\n"
+    )
 
     changed_row_counts = [d for d in row_diffs if d.delta != 0]
     has_differences = (
@@ -395,6 +431,7 @@ def snapshot_diff(
         console.print("No differences found.")
 
 @snapshot_app.command("delete")
+@_refuse_unsafe_paths
 def snapshot_delete(
     name: str = typer.Argument(..., help="Name of the snapshot to delete."),
     yes: bool = typer.Option(
@@ -402,6 +439,7 @@ def snapshot_delete(
     ),
 ) -> None:
     """Delete a stored snapshot. Does not modify the active database."""
+    validate_snapshot_name(name)
     try:
         load_config()
     except ConfigError as exc:
@@ -409,7 +447,7 @@ def snapshot_delete(
         raise typer.Exit(code=3) from exc
 
     if not snapshot_exists(name):
-        console.print(f"[red]No snapshot named '{name}' exists.[/red]")
+        console.print(f"[red]No snapshot named '{escape(name)}' exists.[/red]")
         raise typer.Exit(code=3)
 
     if not yes:
@@ -421,10 +459,10 @@ def snapshot_delete(
     try:
         delete_snapshot_directory(name)
     except SnapshotNotFoundError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=3) from exc
 
-    console.print(f"[green]Snapshot '{name}' deleted.[/green]")
+    console.print(f"[green]Snapshot '{escape(name)}' deleted.[/green]")
     
 if __name__ == "__main__":
     app()

@@ -114,8 +114,10 @@ The validation row must be tested through the `restore` command path, not only b
 | Area | Cases | Expected | Ticket |
 |---|---|---|---|
 | Path containment | Empty, `.`, `..`, `../..`, absolute and separator-containing names, against every command that takes a name | Exit `2`; sentinel files outside are never read, written or deleted | 1.1 |
-| Symbolic links | `.igra`, `snapshots`, a snapshot directory, and a file inside one | Refused; link targets unchanged | 1.1 |
-| Filesystem races | A directory or file replaced by a link, or by another file, after it was checked | The replacement is never read, written or deleted | 1.1 |
+| Symbolic links | `.igra`, `config.toml`, `snapshots`, a snapshot directory, and a file inside one | Refused; link targets unchanged | 1.1 |
+| Filesystem races | A directory or file replaced by a link, moved away, or replaced by another one, after it was checked | The replacement is never read, written or deleted; a moved capture is not reported as successful | 1.1 |
+| Hard links | A snapshot file or `config.toml` linked to a file elsewhere | The other file keeps its content | 1.1 |
+| Dump edited in place | The open dump file is overwritten between the checksum and the swap | `untouched`, exit `4` | 1.3 |
 | Concurrent operations | Every conflicting pair in ARCHITECTURE §5.3, within one project and across two projects using the same database; a holder killed mid-operation; a role with no access beyond what `create` needs today | Immediate failure, nothing changed, locks released | 1.4 |
 | Swap, before commit | Failure before, between and after the renames; process killed; a session that cannot be terminated | `untouched`, original OID still under the target name | 1.2 |
 | Swap, reconnecting clients | 8 clients reconnecting continuously, repeated | `replaced` every time | 1.2 |

@@ -9,6 +9,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import BinaryIO
 
 import psycopg
 from pydantic import BaseModel
@@ -20,6 +21,7 @@ from igra.adapter.postgres import (
     get_table_row_counts,
 )
 from igra.config import DatabaseConfig
+from igra.files import open_binary
 
 
 class TableInfo(BaseModel):
@@ -78,11 +80,13 @@ def build_metadata(
     )
 
 
-def save_metadata(metadata: SnapshotMetadata, path: Path) -> None:
-    """Write metadata as JSON to the given path."""
-    path.write_text(metadata.model_dump_json(indent=2))
+def save_metadata(metadata: SnapshotMetadata, path: Path | BinaryIO) -> None:
+    """Write metadata as JSON to the given path or open file."""
+    with open_binary(path, "wb") as f:
+        f.write(metadata.model_dump_json(indent=2).encode())
 
 
-def load_metadata(path: Path) -> SnapshotMetadata:
-    """Read and validate metadata JSON from the given path."""
-    return SnapshotMetadata.model_validate_json(path.read_text())
+def load_metadata(path: Path | BinaryIO) -> SnapshotMetadata:
+    """Read and validate metadata JSON from the given path or open file."""
+    with open_binary(path, "rb") as f:
+        return SnapshotMetadata.model_validate_json(f.read())

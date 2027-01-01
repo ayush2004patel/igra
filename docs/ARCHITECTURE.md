@@ -115,7 +115,9 @@ Snapshot names come from the user and become directory names, so they are never 
 | New names | 1–100 characters: ASCII letters, digits, `.`, `_`, `-`, starting with a letter or digit |
 | Existing names | A snapshot made by an earlier version may have another name, but only if it is a single path component. Empty names, `.`, `..`, absolute paths and names containing a path separator are always rejected |
 | Location | The snapshot directory must be a direct child of `.igra/snapshots` |
-| Symbolic links | Refused for `.igra`, `snapshots`, the snapshot directory and the files inside it |
+| Symbolic links | Refused for `.igra`, `config.toml`, `snapshots`, the snapshot directory and the files inside it, for reading and writing |
+| Hard links | Cannot be told apart from ordinary files, so they are made harmless instead: IGRA only writes to files it has just created, and deleting a snapshot removes names, never the content of a file linked elsewhere |
+| Moved directories | An operation keeps using the directory it opened. A capture whose directory was moved or replaced fails, and a deletion refuses a directory other than the one it checked |
 | Deletion | The location and link checks are repeated immediately before anything is removed |
 
 A rejected name changes nothing on disk or in any database.
@@ -207,6 +209,19 @@ Sharing one snapshot between `pg_dump` and the row counts has been verified. The
 - Before **any** restore, IGRA recomputes the checksum and compares it. A mismatch aborts the restore before touching any database.
 - This protects against partial writes, disk corruption, and accidental manual edits to the dump.
 - The checksum covers `dump.pgcustom` only. Unreadable or invalid metadata is reported as an integrity failure, but a well-formed manual edit to `metadata.json` is not detected by the checksum.
+
+### 8.1 Threat boundary
+
+The checksum detects accidents. It is not a signature.
+
+| Situation | Protection |
+|---|---|
+| The dump is damaged or edited before a restore | Checksum mismatch, target untouched |
+| The dump file is replaced during a restore | The restore keeps using the open file it verified |
+| The dump file is edited in place after it was verified | The checksum is verified again after `pg_restore` finishes and before the swap. An edit that is undone before that check is not detected |
+| Another user edits the files | Prevented by file permissions (§5.2) |
+| Someone with write access to the snapshot changes both the dump and its checksum | **Not protected.** They have the same access as the user running IGRA |
+| A snapshot comes from an untrusted source | **Not protected.** Restoring runs SQL from the archive with the connecting role's privileges. Only restore snapshots you trust |
 
 ---
 

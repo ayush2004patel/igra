@@ -12,10 +12,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 import psycopg
 
 from igra.config import DatabaseConfig
+from igra.files import open_binary
 
 
 class ConnectionError_(Exception):
@@ -129,7 +131,7 @@ def get_pg_dump_version() -> str:
 
 
 def dump_database(
-    config: DatabaseConfig, password: str, output_path: Path
+    config: DatabaseConfig, password: str, output_path: Path | BinaryIO
 ) -> None:
     """Run `pg_dump -Fc` against the configured database, writing to output_path.
 
@@ -152,18 +154,20 @@ def dump_database(
         "-h", config.host,
         "-p", str(config.port),
         "-U", config.user,
-        "-f", str(output_path),
         config.dbname,
     ]
 
     try:
-        result = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with open_binary(output_path, "wb") as output:
+            result = subprocess.run(
+                cmd,
+                env=env,
+                stdout=output,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            dump_size = os.fstat(output.fileno()).st_size
     except FileNotFoundError as exc:
         raise DumpError(
             "pg_dump was not found on PATH. Is PostgreSQL client tools installed?"
@@ -174,10 +178,8 @@ def dump_database(
             f"pg_dump failed (exit code {result.returncode}): {result.stderr.strip()}"
         )
 
-    if not output_path.is_file() or output_path.stat().st_size == 0:
-        raise DumpError(
-            f"pg_dump reported success but produced no output at {output_path}"
-        )
+    if dump_size == 0:
+        raise DumpError("pg_dump reported success but produced no output")
 
 
 
@@ -246,7 +248,7 @@ def restore_database(
     config: DatabaseConfig,
     password: str,
     target_dbname: str,
-    dump_file: Path,
+    dump_file: Path | BinaryIO,
 ) -> None:
     """Run `pg_restore` from dump_file into target_dbname.
 
@@ -263,17 +265,18 @@ def restore_database(
         "-p", str(config.port),
         "-U", config.user,
         "-d", target_dbname,
-        str(dump_file),
     ]
 
     try:
-        result = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        with open_binary(dump_file, "rb") as dump:
+            result = subprocess.run(
+                cmd,
+                env=env,
+                stdin=dump,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
     except FileNotFoundError as exc:
         raise RestoreError(
             "pg_restore was not found on PATH. Is PostgreSQL client tools installed?"
