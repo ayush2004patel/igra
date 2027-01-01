@@ -1,7 +1,8 @@
 # IGRA — Roadmap
 
-**Sources of truth:** `PRD.md` (scope), `ARCHITECTURE.md` (technical approach), `DATA-MODEL.md` (entities), `CLI-SPEC.md` (exact commands + open `TBD`s).
-**Purpose:** sequence MVP delivery and resolve outstanding `TBD`s at the right point — not before they're needed, not left unresolved past implementation.
+**Sources of truth:** `PRD.md` (scope), `ARCHITECTURE.md` (technical approach), `DATA-MODEL.md` (entities), `CLI-SPEC.md` (exact commands).
+**Purpose:** sequence MVP delivery and resolve open decisions at the right point — not before they're needed, not left unresolved past implementation.
+**Current work:** the v0.1.1 remediation, tracked in [`REMEDIATION.md`](REMEDIATION.md). Weeks 1–4 below are the original MVP plan, kept as a record.
 
 ---
 
@@ -93,18 +94,18 @@ Engine        Safety         Polish           Packaging
 
 ## 6. Cross-Cutting: `TBD` Resolution Tracker
 
-Every `TBD` currently open in `CLI-SPEC.md` is resolved by a specific week above, not left to implementation-time improvisation:
+Every `TBD` from the first draft of `CLI-SPEC.md` is now resolved or deferred there:
 
-| `TBD` | CLI-SPEC location | Resolved in |
+| `TBD` | CLI-SPEC location | Resolution |
 |---|---|---|
-| `init` connection-input method | §5 | Week 1 |
-| Snapshot name-collision behavior on `create` | §7 | Week 1 |
-| Confirmation-prompt UX / non-interactive bypass | §3, §11, §12 | Week 2–3 |
-| `--json` output mode | §3 | Not resolved in MVP — deferred, see §7 below |
-| `snapshot list` output columns | §8 | Week 3 |
-| `diff` exit code on differences-found | §10 | Week 3 |
-| Restore replacement-failure exit code / resulting state | §11 | Week 2 (spike-dependent) |
-| `--version`, verbosity flag | §3 | Week 3 |
+| `init` connection-input method | §5 | Flags, with prompts for missing values |
+| Snapshot name-collision behavior on `create` | §7 | Rejected, exit `2` |
+| Confirmation-prompt UX / non-interactive bypass | §3, §11, §12 | Yes/no prompt, `--yes` to skip |
+| `--json` output mode | §3 | Deferred, see §7 below |
+| `snapshot list` output columns | §8 | Name, Created, Size (bytes) |
+| `diff` exit code on differences-found | §10 | `0`; a non-zero option is deferred |
+| Restore replacement-failure exit code / resulting state | §11 | `1` with `untouched`, or `5` with `unknown` when it cannot be verified |
+| `--version`, verbosity flag | §3 | `--version` exists; verbosity is deferred |
 
 ---
 
@@ -120,6 +121,12 @@ Consistent with PRD §12 and ARCHITECTURE §17 — not scheduled in any week abo
 - Anonymization/PII redaction
 - `--json` machine-readable output (no prior document commits to this; may be reconsidered post-MVP)
 - TUI / API
+- Verbosity flags
+- Overwriting an existing snapshot
+- A non-zero `diff` exit code when differences exist
+- Automatic removal of previous databases kept by `restore`
+- Waiting for a conflicting operation instead of failing
+- Native Windows support
 
 ---
 
@@ -128,5 +135,8 @@ Consistent with PRD §12 and ARCHITECTURE §17 — not scheduled in any week abo
 | Version | Criteria |
 |---|---|
 | `v0.1.0` | All Week 1–4 exit criteria met; all MVP commands from CLI-SPEC §2 implemented; restore safety model manually verified against all documented failure stages |
+| `v0.1.1` | Every release gate in `REMEDIATION.md` met |
+
+`v0.1.0` was released on 2026-08-29 without meeting all of its criteria: required safety tests were missing, and `pip install igra` does not install this project because the PyPI name belongs to an unrelated package. It is marked as a pre-release with a safety warning.
 
 No milestone before `v0.1.0` is intended for public use — internal development builds only.

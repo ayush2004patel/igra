@@ -2,7 +2,9 @@
 
 **Companion to:** `PRD.md` (product source of truth — defines WHAT and WHY).
 **This document defines HOW.**
-**Status:** Draft v1.0 — MVP architecture
+**Status:** v1.1 — MVP architecture, updated for the v0.1.1 remediation
+
+> **Implementation status:** this document describes the approved v0.1.1 behavior. Parts of it are not implemented yet. [`REMEDIATION.md`](REMEDIATION.md) records which ticket delivers each part and its progress.
 
 ---
 
@@ -67,7 +69,7 @@ PostgreSQL Adapter ──▶ pg_dump -Fc ──▶ dump.pgcustom
 Snapshot Storage ──▶ writes metadata.json + checksum.sha256
 ```
 
-Every command follows the same shape: **Command Layer → State Engine → (Capture | Diff | Restore) → PostgreSQL Adapter → Snapshot Storage**. No layer skips ahead — the Command Layer never talks to the adapter directly, and the adapter never writes snapshot files itself.
+Every command follows the same shape: **Command Layer → State Engine → (Capture | Diff | Restore) → PostgreSQL Adapter → Snapshot Storage**. No layer skips ahead — the Command Layer never talks to the adapter directly, and the adapter never writes snapshot files itself (`pg_dump` writes the archive to the path it is given).
 
 ---
 
@@ -87,6 +89,8 @@ The snapshot engine has three operations, all built on the same underlying primi
 
 ```
 .igra/
+├── config.toml                # connection settings, never a password
+├── lock                       # project lock file (§5.3)
 └── snapshots/
     └── <snapshot-name>/
         ├── dump.pgcustom      # pg_dump custom-format archive (schema + data)
@@ -101,6 +105,48 @@ The snapshot engine has three operations, all built on the same underlying primi
 | `checksum.sha256` | Verified before any restore is attempted |
 
 `.igra/` lives inside the project directory by default and stores data **only locally** — no snapshot content leaves the machine.
+
+### 5.1 Path containment
+
+Snapshot names come from the user and become directory names, so they are never trusted as paths.
+
+| Rule | Detail |
+|---|---|
+| New names | 1–100 characters: ASCII letters, digits, `.`, `_`, `-`, starting with a letter or digit |
+| Existing names | A snapshot made by an earlier version may have another name, but only if it is a single path component. Empty names, `.`, `..`, absolute paths and names containing a path separator are always rejected |
+| Location | The snapshot directory must be a direct child of `.igra/snapshots` |
+| Symbolic links | Refused for `.igra`, `snapshots`, the snapshot directory and the files inside it |
+| Deletion | The location and link checks are repeated immediately before anything is removed |
+
+A rejected name changes nothing on disk or in any database.
+
+### 5.2 Creation and permissions
+
+- A snapshot is built in a hidden temporary directory under `.igra/snapshots` and renamed into place only when all three files are complete. An interrupted capture therefore never appears as a snapshot and never blocks its name.
+- Hidden temporary directories are ignored by every command. `create` removes leftovers while it holds the exclusive project lock.
+- Directories are created with mode `0700` and files with `0600`, whatever the umask. Permissions of existing snapshots are not changed silently.
+
+### 5.3 Concurrent IGRA operations
+
+| Lock | Protects | Held by |
+|---|---|---|
+| Project lock: an operating-system lock on `.igra/lock` | Snapshot files in this project | `create`, `delete`: exclusive. `restore`, `diff`: shared |
+| Database-level coordination: mechanism to be established by the ticket 1.4 prototype | The target database, across all projects using that server | `create` and `restore` |
+
+- A conflict fails immediately with a message naming the conflicting resource. IGRA does not queue or wait.
+- Both are released by the operating system or PostgreSQL if IGRA crashes, so there are no stale locks to clean up.
+- The project lock alone is not enough: two projects can target the same database, and each would hold only its own lock.
+- `list` and `show` take no lock. They only ever see complete snapshots (§5.2).
+
+**Requirements for the database-level mechanism:**
+
+| Requirement | Detail |
+|---|---|
+| Conflicts | A restore excludes every other restore and every capture of the same database, from any project. Captures may run together |
+| Survives the swap | Protection must hold while the target's sessions are terminated and the database is renamed |
+| No new permissions | It must not require privileges or database access that `create` or `restore` does not already need. If that proves impossible, the design is reviewed before it is implemented |
+
+PostgreSQL advisory locks are the leading candidate, with an open problem: they are local to one database. A lock taken in the target is lost when its sessions are terminated for the swap, while a lock taken in the `postgres` maintenance database would require `create` to have access it does not need today. Ticket 1.4 prototypes the options and presents a design for approval before implementation.
 
 ---
 
@@ -129,10 +175,29 @@ Captured at snapshot time, alongside the dump, using lightweight queries (not fu
 | Source database name | Adapter connection info |
 | PostgreSQL server version | `SHOW server_version` or equivalent |
 | `pg_dump` tool version | Adapter, at capture time |
-| Per-table row counts | One lightweight query per table |
+| Per-table row counts | One `COUNT(*)` per table, in the same database snapshot as the dump (§7.1) |
 | Dump file size | Filesystem, after dump completes |
 
 This metadata is what powers `snapshot list`, `snapshot show`, and the row-count portion of `snapshot diff` — all without needing to open or restore the archive.
+
+### 7.1 Capture consistency
+
+The dump and the row counts must describe the same moment, or the snapshot can fail validation on every restore.
+
+1. List the tables, then open a `REPEATABLE READ`, read-only transaction and lock them in `ACCESS SHARE` mode, with a time limit. The locks are taken before the transaction's snapshot, so a `TRUNCATE` or table rewrite cannot slip in between.
+2. Export the transaction's snapshot and check that the table list still matches the locked tables.
+3. Run `pg_dump --snapshot=<exported snapshot>` and count rows in the same transaction.
+4. Compare the schema from before and after the dump. This catches changes to objects that table locks do not cover, such as functions and views.
+
+Ordinary reads and writes continue during a capture. Concurrent DDL is never captured silently:
+
+| Event | Result |
+|---|---|
+| Tables cannot be locked within the time limit | Capture fails, no snapshot written |
+| The schema changed during capture | Capture is discarded and the user is asked to retry |
+| DDL is attempted on a locked table | It waits for the capture to finish |
+
+Sharing one snapshot between `pg_dump` and the row counts has been verified. The locking and schema-comparison steps have not; ticket 2.1 starts by prototyping them.
 
 ---
 
@@ -140,7 +205,8 @@ This metadata is what powers `snapshot list`, `snapshot show`, and the row-count
 
 - A SHA-256 checksum of `dump.pgcustom` is computed immediately after capture and stored in `checksum.sha256`.
 - Before **any** restore, IGRA recomputes the checksum and compares it. A mismatch aborts the restore before touching any database.
-- This protects against partial writes, disk corruption, and accidental manual edits to snapshot files.
+- This protects against partial writes, disk corruption, and accidental manual edits to the dump.
+- The checksum covers `dump.pgcustom` only. Unreadable or invalid metadata is reported as an integrity failure, but a well-formed manual edit to `metadata.json` is not detected by the checksum.
 
 ---
 
@@ -166,21 +232,30 @@ pg_restore -l (table of contents)     pg_restore -l (table of contents)
 
 | Diff level | Method | MVP status |
 |---|---|---|
-| Schema (tables, indexes, constraints, sequences) | Compare `pg_restore -l` output between archives | In scope |
+| Schema objects added or removed (tables, views, materialized views, indexes, constraints including foreign keys, sequences, functions, triggers, types) | Compare archive contents, without a database | In scope |
+| Changed definitions of objects present in both (for example columns or function bodies) | Compare the definitions `pg_restore --schema-only` produces from each archive, without a database | In scope, **subject to the 3.2a prototype** |
 | Row counts per table | Compare stored `metadata.json` | In scope |
 | Row-level data differences (actual value changes) | Would require restoring both snapshots and comparing data | **Out of scope for MVP** — matches PRD's explicit statement that a universal row-level diff is not promised |
+
+`diff` output states that row values are not compared, so "no differences" is never read as "identical data". Definition text can vary between `pg_dump` versions, so `diff` warns when the two snapshots were made by different versions. Definition comparison is not implemented until the prototype's results have been reviewed and approved.
 
 ---
 
 ## 10. Restore Workflow
 
-**Design decision to validate during implementation:** the exact PostgreSQL-level replacement mechanism (e.g. `ALTER DATABASE ... RENAME`, or an alternative such as schema-level swap) needs to be validated against real PostgreSQL behavior — connection handling, permission requirements, and edge cases — before being finalized. The sequence below describes the *intended staged process*, not a guaranteed implementation.
+**Decision:** replacement uses two `ALTER DATABASE ... RENAME` statements in a single transaction (§10.1). The sequence below is the whole staged process.
 
 ```
+0. Check the snapshot and target exist; warn about version
+   mismatch (§15); ask for confirmation; then take the locks
+   (§5.3), so an unanswered prompt never blocks other operations
+        │
+        ▼
 1. Verify checksum of dump.pgcustom
         │
         ▼
 2. Create a scratch database
+   (from template0, with the target's encoding and collation)
         │
         ▼
 3. pg_restore into the scratch database
@@ -194,28 +269,84 @@ pg_restore -l (table of contents)     pg_restore -l (table of contents)
  FAILS      PASSES
    │          │
    ▼          ▼
- Drop        Replace target database with scratch database
- scratch     using a protected replacement step
- DB.         (exact mechanism: implementation decision, see §11)
- Target
- untouched.
+ Drop        5. Copy the target's current settings and
+ scratch        permissions to the scratch database (§10.2)
+ DB.            │
+ Target         ▼
+ untouched.  6. Swap the databases in one transaction (§10.1)
+                │
+                ▼
+             7. Report the outcome (§11.1) and the name of
+                the kept previous database
 ```
+
+### 10.1 Replacement mechanism
+
+```
+Connection A                              Connection B
+────────────                              ────────────
+BEGIN
+ALTER DATABASE target RENAME TO previous  terminate the target's sessions
+  (blocks new connections while it waits)   until the rename proceeds
+ALTER DATABASE scratch RENAME TO target
+COMMIT
+```
+
+| Property | Why |
+|---|---|
+| Both renames in one transaction | If either fails, PostgreSQL rolls back both and the target keeps its name |
+| Sessions terminated while the rename waits | Terminating first and renaming afterwards loses to clients that reconnect quickly |
+| Connections are not disabled with `ALLOW_CONNECTIONS false` | That must be committed separately, so a crash could leave the target unreachable |
+| The wait is limited | A session IGRA may not terminate, such as a superuser's, makes the restore fail with the target untouched |
+
+Tested on PostgreSQL 14 with 8 clients reconnecting continuously: terminating first succeeded in 5 of 8 swaps; this design succeeded in 8 of 8, taking at most 0.12 s.
+
+The previous database is kept as `<target>_prev_<timestamp>_<suffix>`, with the target part shortened so the whole name fits PostgreSQL's 63-byte limit. IGRA reports the name and how to remove it, and never deletes it automatically.
+
+### 10.2 Settings and permissions
+
+Restore returns the database's *contents* to the snapshot. It keeps the target's *current* database-level configuration, so a restore never silently undoes a permission change.
+
+| Kept from the target | When applied |
+|---|---|
+| Encoding, collation, character type, locale provider, tablespace | When the scratch database is created |
+| Owner, privileges, connection limit, comment, per-database and per-role-in-database settings | After validation, before the swap |
+
+Settings are applied after validation because some of them, such as a read-only default, would otherwise block the restore itself. If any of them cannot be read or applied, the restore stops and the target is untouched.
+
+Ownership and privileges of objects *inside* the database come from the snapshot. If the connecting role cannot assign an owner, the restore fails with the role named; ownership is never dropped silently.
 
 ---
 
 ## 11. Restore Safety Model
 
-IGRA does **not** describe restore as atomic. It is a **staged, validated restore with a protected replacement step**:
+IGRA does **not** describe restore as atomic. Only the final swap is a single transaction; the operation as a whole is a **staged, validated restore with a protected replacement step**:
 
 | Stage | Guarantee |
 |---|---|
 | Checksum verification | Restore does not begin against a corrupted or tampered archive |
 | Scratch-database restore | The target/live database is never modified during this stage |
 | Validation | The restored scratch database is checked for structural sanity before it is allowed to replace anything |
-| Protected replacement | The target database is only replaced after validation passes; exact mechanism (e.g. rename-based swap) is an implementation decision requiring validation, not a finalized guarantee |
-| Failure handling | On failure at any stage before replacement, the target database is left untouched; the scratch database is cleaned up |
+| Protected replacement | The target database is only replaced after validation passes and its settings have been copied. Both renames commit together or not at all (§10.1) |
+| Failure handling | On failure at any stage before replacement, the target database is left untouched; the scratch database is cleaned up. If cleanup fails, the leftover database is named |
+| Interruption (Ctrl-C) | Treated as a failure at the current stage, with the same guarantees |
 
 This model is intentionally conservative: **if IGRA cannot guarantee safety at a given stage, it stops before the target database is touched**, rather than proceeding on an assumption.
+
+### 11.1 Swap outcomes
+
+| Outcome | How it is known | Reported state | What IGRA does |
+|---|---|---|---|
+| Failure before commit | PostgreSQL returned an error, or `COMMIT` was never sent | `untouched` | The transaction rolls back; drop the scratch database |
+| Successful commit | PostgreSQL confirmed the commit | `replaced` | The restore succeeded. Any later problem is a warning and does not change the result |
+| Ambiguous commit | The connection was lost after `COMMIT` was sent and before it was confirmed | Verified first, see below | Nothing is dropped until the outcome is known |
+
+To resolve an ambiguous commit, IGRA reconnects for a limited time and then:
+
+1. Checks the status of the swap's transaction by its transaction ID. While it is still in progress, IGRA keeps waiting; a lost connection does not mean the server has stopped working on it.
+2. Compares database OIDs. The target name belongs either to the original database (`untouched`) or to the scratch database (`replaced`).
+
+If both checks agree, that state is reported. If the server cannot be reached in time, or the checks disagree, the state is `unknown`. `unknown` is used in no other case. IGRA then deletes nothing and prints the database names involved and how to inspect them.
 
 ---
 
@@ -243,6 +374,8 @@ PostgreSQL
 
 This boundary exists so a future adapter (e.g. MariaDB) could be added without changing Capture, Diff, or Restore logic — that is a future extension point, not MVP work.
 
+The current code does not meet this boundary: several engine modules import the PostgreSQL adapter or `psycopg` directly. Ticket 4.1 adds the one interface described here, without a plugin system or a second adapter.
+
 ---
 
 ## 13. Error Handling
@@ -251,10 +384,19 @@ This boundary exists so a future adapter (e.g. MariaDB) could be added without c
 |---|---|
 | Cannot connect to source database | Capture aborts, clear error, no partial snapshot written |
 | `pg_dump` fails mid-capture | Partial dump file is discarded, not left as a misleadingly "complete" snapshot |
+| Schema changes during capture, or tables cannot be locked | Capture is discarded, user asked to retry (§7.1) |
+| Capture is interrupted | Nothing appears as a snapshot (§5.2) |
+| Another IGRA operation conflicts | Fails immediately, nothing changed (§5.3) |
+| Invalid or unsafe snapshot name or path | Rejected, nothing changed (§5.1) |
+| Named snapshot does not exist | Reported, nothing changed |
+| Snapshot metadata or checksum file missing or invalid | Reported as an integrity failure, no traceback |
 | Checksum mismatch before restore | Restore aborts before any database is touched |
 | Scratch database restore fails | Scratch database is dropped, target database untouched |
 | Scratch database fails validation | Scratch database is dropped, target database untouched, reason reported |
-| Replacement step fails | Documented as a known risk area pending the implementation decision in §11 — target-database state in this specific failure window must be explicitly tested and documented before release |
+| Target settings cannot be copied | Scratch database is dropped, target database untouched, setting named |
+| Replacement step fails | One of the three outcomes in §11.1 |
+
+Errors include the underlying PostgreSQL message. They never include the password.
 
 ---
 
@@ -263,7 +405,8 @@ This boundary exists so a future adapter (e.g. MariaDB) could be added without c
 | Boundary | Rule |
 |---|---|
 | Data location | Snapshot data stays on local disk under `.igra/` — never transmitted externally |
-| Credentials | Database connection credentials are never written into snapshot files |
+| Credentials | Database connection credentials are never written into snapshot files or shown in output |
+| File access | Snapshot files are readable only by their owner (§5.2) |
 | Telemetry | None. IGRA does not phone home |
 | Sensitive data in snapshots | Snapshots contain real captured data by nature of the tool; IGRA does not currently redact or anonymize — this is a known MVP limitation (see §16), not a silent gap |
 | Metadata exposure | `metadata.json` and `snapshot show` are designed to avoid unnecessarily exposing full data values while still being useful for inspection |
@@ -275,6 +418,14 @@ This boundary exists so a future adapter (e.g. MariaDB) could be added without c
 - Custom-format dumps are inherently portable across machines and operating systems — this is a property of the format itself, not something IGRA has to build.
 - **Major-version compatibility is not guaranteed in reverse.** `pg_restore` generally supports restoring into an equal-or-newer PostgreSQL major version, not older.
 - `metadata.json` records the source server's PostgreSQL version so IGRA can warn before attempting a restore likely to fail due to a version mismatch.
+- The warning appears before confirmation when the target server's major version is older than the snapshot's, including with `--yes`. It does not block the restore: an incompatible archive fails in the scratch database, with the target untouched.
+- `pg_dump` cannot dump a server with a newer major version than its own. The installed client tools must be at least as new as the server.
+- Supported servers are the major versions officially maintained by the PostgreSQL project at release time, limited to those that pass compatibility testing (ticket 4.2).
+
+### 15.1 Platforms
+
+- Linux and macOS are supported. On Windows, use WSL or Docker; native Windows support is deferred.
+- The Docker image is an optional way to package IGRA. Docker is never a runtime dependency.
 
 ---
 
@@ -287,7 +438,11 @@ Stated explicitly, not left implicit:
 - No row-level data diffing — only schema-level and row-count-level comparison.
 - No anonymization or PII redaction — snapshots contain real data as captured.
 - Optimized for typical dev/test database sizes, not production-scale databases.
-- The exact database-replacement mechanism in Restore (§10–11) is not yet finalized or guaranteed atomic.
+- Restore as a whole is not atomic; only the final swap is a single transaction (§10–11).
+- Restore disconnects every client of the target database during the swap.
+- Each restore keeps the previous database, which uses disk space until the user removes it.
+- Logical replication slots and subscriptions belonging to the target are not handled.
+- Concurrent DDL can make a capture fail and need a retry (§7.1).
 
 ---
 

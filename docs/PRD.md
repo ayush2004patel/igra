@@ -177,7 +177,8 @@ Explicitly excluded from MVP — these may become future scope, but are not part
 - Web dashboard
 - TUI
 - Kubernetes integration
-- Docker integration
+- Docker integration (managing databases in containers; the optional Docker image only packages IGRA)
+- Native Windows support (use WSL or Docker)
 - GitHub integration
 - Automatic production synchronization
 - Automatic PII detection/anonymization
@@ -239,17 +240,17 @@ Possible post-MVP directions (not MVP requirements, must not expand MVP scope):
 
 ---
 
-## 14. Open Questions / Decisions
+## 14. Product Decisions Resolved Elsewhere
 
-These are intentionally unresolved at the product level and must be answered in the appropriate document before implementation:
+These were left open at the product level. Each is now answered in the document named:
 
-- [ ] Exact snapshot storage mechanism (full dump, filesystem-level copy, logical export, or other) — `ARCHITECTURE.md`
-- [ ] Exact diff algorithm and what "meaningful difference" includes at the row level — `ARCHITECTURE.md`
-- [ ] Exact restoration mechanism and how safety confirmation is implemented — `ARCHITECTURE.md` / `CLI-SPEC.md`
-- [ ] Snapshot storage location and format — `DATA-MODEL.md`
-- [ ] What "database metadata" and "integrity information" precisely consist of per snapshot — `DATA-MODEL.md`
-- [ ] Exact CLI flags, exit codes, and output formatting — `CLI-SPEC.md`
-- [ ] How large databases are handled within MVP performance expectations — `ARCHITECTURE.md`
+- [x] Exact snapshot storage mechanism — full custom-format dump, `ARCHITECTURE.md` §6
+- [x] Exact diff algorithm — `ARCHITECTURE.md` §9. At the row level, only row counts. Reporting changed definitions depends on the 3.2a prototype (`REMEDIATION.md`)
+- [x] Exact restoration mechanism and how safety confirmation is implemented — `ARCHITECTURE.md` §10–11, `CLI-SPEC.md` §11
+- [x] Snapshot storage location and format — `DATA-MODEL.md` §10, `ARCHITECTURE.md` §5
+- [x] What "database metadata" and "integrity information" precisely consist of per snapshot — `DATA-MODEL.md` §3–5
+- [x] Exact CLI flags, exit codes, and output formatting — `CLI-SPEC.md` §3–12
+- [x] How large databases are handled within MVP performance expectations — not optimized for, `ARCHITECTURE.md` §16
 
 ---
 
@@ -262,5 +263,4 @@ This PRD defines **what** IGRA is and **why** it exists. The following documents
 - **`ARCHITECTURE.md`** — repository structure, modules, adapter design, snapshot/restore mechanism, technology justification.
 - **`TESTING.md`** — test strategy, fixtures, unit/integration/CLI tests, edge cases, and coverage expectations.
 - **`ROADMAP.md`** — development milestones and scope boundaries.
-
-Any requirement marked open above is intentional and must be resolved in the appropriate document before the relevant feature is implemented.
+- **`REMEDIATION.md`** — the v0.1.1 remediation plan, its decisions and progress.

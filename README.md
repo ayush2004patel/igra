@@ -1,4 +1,7 @@
 
+> [!WARNING]
+> **Pre-release: use only with disposable databases and projects.** Known bugs can delete files outside IGRA's folder (`igra snapshot delete ../..`) or leave a database renamed after a failed restore. Fixes and progress are tracked in [`docs/REMEDIATION.md`](docs/REMEDIATION.md).
+
 IGRA is **not** a backup tool. It's a developer workflow layer on top of PostgreSQL's own primitives — for capturing, naming, comparing, and safely returning to database states while you work.
 
 ---
@@ -134,6 +137,7 @@ Full spec-driven planning documentation is in [`docs/`](docs/):
 - [`CLI-SPEC.md`](docs/CLI-SPEC.md) — exact CLI behavior
 - [`ROADMAP.md`](docs/ROADMAP.md) — development milestones
 - [`TESTING.md`](docs/TESTING.md) — test strategy
+- [`REMEDIATION.md`](docs/REMEDIATION.md) — v0.1.1 remediation plan, decisions and progress
 
 ## Status
 
